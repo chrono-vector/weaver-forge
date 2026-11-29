@@ -1909,7 +1909,25 @@ def check_docker_exit_code(text: str, fields: dict[str, str], errors: list[str],
         fail(errors, f"{name}: outcome ({file_outcome}) does not match BUILD_EXIT_CODE.txt outcome ({outcome})")
 
 
-def check_build_timing(fields: dict[str, str], errors: list[str], outcome: str | None) -> None:
+def _infrastructure_cargo_started(name: str, cargo_started: str | None, errors: list[str]) -> str | None:
+    """Return YES or NO for an infrastructure read. Do not guess a phase."""
+    if cargo_started in ("YES", "NO"):
+        return cargo_started
+    fail(
+        errors,
+        f"{name}: BUILD_EXIT_CODE.txt cargo_started must be YES|NO to read "
+        f"infrastructure container facts (found {cargo_started!r})",
+    )
+    return None
+
+
+def check_build_timing(
+    fields: dict[str, str],
+    errors: list[str],
+    outcome: str | None,
+    *,
+    cargo_started: str | None = None,
+) -> None:
     name = "BUILD_TIMING.txt"
     file_outcome = fields.get("outcome")
     if file_outcome not in OUTCOME_VALUES:
@@ -1920,12 +1938,29 @@ def check_build_timing(fields: dict[str, str], errors: list[str], outcome: str |
         for key in ("cargo_started_utc", "cargo_finished_utc"):
             if not fields.get(key):
                 fail(errors, f"{name}: {key} is required when outcome is {outcome}")
+    elif outcome == "INFRASTRUCTURE_FAILURE" and cargo_started == "YES":
+        # Cargo already started. A missing or sentinel stamp is incomplete.
+        # Do not treat NOT_APPLICABLE as a filled-in cargo time.
+        for key in ("cargo_started_utc", "cargo_finished_utc"):
+            value = fields.get(key, "")
+            if not value or value in NOT_REACHED_SENTINELS:
+                fail(
+                    errors,
+                    f"{name}: {key} must be a recorded cargo timestamp when outcome is "
+                    "INFRASTRUCTURE_FAILURE and cargo_started=YES",
+                )
     status = fields.get("status", "")
     if status not in ("OK", "FAILED"):
         fail(errors, f"{name}: status must be OK|FAILED")
 
 
-def check_artifact_identity(fields: dict[str, str], errors: list[str], outcome: str | None) -> None:
+def check_artifact_identity(
+    fields: dict[str, str],
+    errors: list[str],
+    outcome: str | None,
+    *,
+    cargo_started: str | None = None,
+) -> None:
     name = "ARTIFACT_IDENTITY.txt"
     run_id = fields.get("run_id", "")
     if "run_id" in fields and not is_safe_token(run_id):
@@ -1934,16 +1969,33 @@ def check_artifact_identity(fields: dict[str, str], errors: list[str], outcome: 
     require_exact(name, fields, "ldd_used", "NO", errors)
     if outcome is None:
         return
-    if outcome == "CARGO_SUCCEEDED_ARTIFACT_PRESENT":
+    read_observed = False
+    if outcome == "INFRASTRUCTURE_FAILURE":
+        started = _infrastructure_cargo_started(name, cargo_started, errors)
+        if started is None:
+            return
+        if started == "NO":
+            expected_applicable, expected_present = "no", "no"
+        else:
+            # Cargo ran. Keep the container's present/hash/size/path.
+            read_observed = True
+            expected_applicable, expected_present = None, None
+    elif outcome == "CARGO_SUCCEEDED_ARTIFACT_PRESENT":
         expected_applicable, expected_present = "yes", "yes"
     elif outcome == "CARGO_SUCCEEDED_ARTIFACT_MISSING":
         expected_applicable, expected_present = "yes", "no"
     else:
         expected_applicable, expected_present = "no", "no"
-    if fields.get("applicable") != expected_applicable:
-        fail(errors, f"{name}: applicable must be {expected_applicable} for outcome {outcome}")
-    if fields.get("artifact_present") != expected_present:
-        fail(errors, f"{name}: artifact_present must be {expected_present} for outcome {outcome}")
+    if read_observed:
+        if fields.get("applicable") not in ("yes", "no"):
+            fail(errors, f"{name}: applicable must be yes|no for outcome {outcome}")
+        if fields.get("artifact_present") not in ("yes", "no"):
+            fail(errors, f"{name}: artifact_present must be yes|no for outcome {outcome}")
+    else:
+        if fields.get("applicable") != expected_applicable:
+            fail(errors, f"{name}: applicable must be {expected_applicable} for outcome {outcome}")
+        if fields.get("artifact_present") != expected_present:
+            fail(errors, f"{name}: artifact_present must be {expected_present} for outcome {outcome}")
     if fields.get("artifact_present") == "yes":
         for key in ("artifact_sha256", "artifact_size_bytes", "artifact_filename", "artifact_path"):
             if not fields.get(key):
@@ -1958,7 +2010,13 @@ def check_artifact_identity(fields: dict[str, str], errors: list[str], outcome: 
         fail(errors, f"{name}: reason is required when artifact_present=no")
 
 
-def check_static_artifact_inspection(fields: dict[str, str], errors: list[str], outcome: str | None) -> None:
+def check_static_artifact_inspection(
+    fields: dict[str, str],
+    errors: list[str],
+    outcome: str | None,
+    *,
+    cargo_started: str | None = None,
+) -> None:
     name = "STATIC_ARTIFACT_INSPECTION.txt"
     # Always-present-key requirement (regardless of applicability): the
     # container script always emits every per-tool key, using an empty value
@@ -1969,11 +2027,28 @@ def check_static_artifact_inspection(fields: dict[str, str], errors: list[str], 
         fail(errors, f"{name}: status must be one of OK|FAILED|NOT_APPLICABLE")
     if outcome is None:
         return
-    expected = "yes" if outcome == "CARGO_SUCCEEDED_ARTIFACT_PRESENT" else "no"
-    if fields.get("applicable") != expected:
-        fail(errors, f"{name}: applicable must be {expected} for outcome {outcome}")
-    if fields.get("artifact_present") != expected:
-        fail(errors, f"{name}: artifact_present must be {expected} for outcome {outcome}")
+    read_observed = False
+    if outcome == "INFRASTRUCTURE_FAILURE":
+        started = _infrastructure_cargo_started(name, cargo_started, errors)
+        if started is None:
+            return
+        if started == "NO":
+            expected = "no"
+        else:
+            read_observed = True
+            expected = None
+    else:
+        expected = "yes" if outcome == "CARGO_SUCCEEDED_ARTIFACT_PRESENT" else "no"
+    if read_observed:
+        if fields.get("applicable") not in ("yes", "no"):
+            fail(errors, f"{name}: applicable must be yes|no for outcome {outcome}")
+        if fields.get("artifact_present") not in ("yes", "no"):
+            fail(errors, f"{name}: artifact_present must be yes|no for outcome {outcome}")
+    else:
+        if fields.get("applicable") != expected:
+            fail(errors, f"{name}: applicable must be {expected} for outcome {outcome}")
+        if fields.get("artifact_present") != expected:
+            fail(errors, f"{name}: artifact_present must be {expected} for outcome {outcome}")
     file_outcome = fields.get("outcome")
     expected_file_outcome = "CARGO_SUCCEEDED_ARTIFACT_PRESENT" if expected == "yes" else "NOT_APPLICABLE"
     if file_outcome != expected_file_outcome:
@@ -1985,7 +2060,15 @@ def check_static_artifact_inspection(fields: dict[str, str], errors: list[str], 
     complete = fields.get("inspection_complete", "")
     if complete not in ("yes", "no"):
         fail(errors, f"{name}: inspection_complete must be yes|no")
-    if expected == "yes":
+    if (
+        read_observed
+        and fields.get("applicable") == "yes"
+        and fields.get("artifact_present") == "no"
+        and complete != "no"
+    ):
+        fail(errors, f"{name}: inspection_complete must be no when artifact_present=no")
+    applicable_yes = expected == "yes" or (read_observed and fields.get("applicable") == "yes")
+    if applicable_yes:
         for key in STATIC_TOOL_EXIT_CODE_FIELDS:
             value = fields.get(key, "")
             if not value:
@@ -2065,16 +2148,16 @@ def check_witness_statement(
     ):
         fail(errors, f"{name}: {err}")
 
-    build_timing = file_fields.get("BUILD_TIMING.txt") or {}
-    if build_timing:
-        for err in sb.validate_timing_equality_against_build_timing(
+    docker_exit = file_fields.get("DOCKER_EXIT_CODE.txt") or {}
+    if docker_exit:
+        for err in sb.validate_timing_equality_against_docker_exit(
             execution_started_utc=fields.get("execution_started_utc", ""),
             execution_finished_utc=fields.get("execution_finished_utc", ""),
-            build_timing_fields=build_timing,
+            docker_exit_fields=docker_exit,
         ):
             fail(errors, f"{name}: {err}")
     else:
-        fail(errors, f"{name}: BUILD_TIMING.txt required to equality-bind execution timing")
+        fail(errors, f"{name}: DOCKER_EXIT_CODE.txt required to equality-bind execution timing")
 
     # Direct critical equality bindings to authoritative package values.
     final_binding = file_fields.get(FINAL_BINDING_NAME) or {}
@@ -3735,6 +3818,9 @@ def _evaluate_dir(
 
     if "BUILD_EXIT_CODE.txt" in file_fields:
         check_build_exit_code(file_fields["BUILD_EXIT_CODE.txt"], errors, outcome)
+    cargo_started = None
+    if "BUILD_EXIT_CODE.txt" in file_fields:
+        cargo_started = file_fields["BUILD_EXIT_CODE.txt"].get("cargo_started")
 
     if "BUILD_ENVIRONMENT.txt" in file_fields and not placeholder_skip(
         "BUILD_ENVIRONMENT.txt",
@@ -3751,13 +3837,17 @@ def _evaluate_dir(
             file_texts.get("DOCKER_EXIT_CODE.txt", ""), file_fields["DOCKER_EXIT_CODE.txt"], errors, outcome
         )
     if "BUILD_TIMING.txt" in file_fields:
-        check_build_timing(file_fields["BUILD_TIMING.txt"], errors, outcome)
+        check_build_timing(file_fields["BUILD_TIMING.txt"], errors, outcome, cargo_started=cargo_started)
     if "ARTIFACT_IDENTITY.txt" in file_fields:
-        check_artifact_identity(file_fields["ARTIFACT_IDENTITY.txt"], errors, outcome)
+        check_artifact_identity(
+            file_fields["ARTIFACT_IDENTITY.txt"], errors, outcome, cargo_started=cargo_started
+        )
 
     static_inspection_incomplete = False
     if "STATIC_ARTIFACT_INSPECTION.txt" in file_fields:
-        check_static_artifact_inspection(file_fields["STATIC_ARTIFACT_INSPECTION.txt"], errors, outcome)
+        check_static_artifact_inspection(
+            file_fields["STATIC_ARTIFACT_INSPECTION.txt"], errors, outcome, cargo_started=cargo_started
+        )
         if outcome == "CARGO_SUCCEEDED_ARTIFACT_PRESENT":
             static_inspection_incomplete = file_fields["STATIC_ARTIFACT_INSPECTION.txt"].get(
                 "inspection_complete"
@@ -4008,17 +4098,35 @@ def _stdout_v1_snapshot(evidence_dir: Path) -> dict:
         "schema_register_version": SCHEMA_REGISTER_VERSION,
         "schema_register_sha256": identities["active_register"][1],
     }
-    return {"binding": binding, "identity_files": identities}
+    return {
+        "binding": binding,
+        "identity_files": identities,
+        # Peer bytes already read for the snapshot. v1 ignores this key.
+        # A change still fails the before/after comparison.
+        "host_outcome_bytes": contents[HOST_OUTCOME_INGESTION_NAME],
+    }
 
 
-def _main_stdout_v1(evidence_dir: Path, mode: str, request_id: str) -> int:
-    """Opt-in structural transport, not a complete authoritative result tuple."""
+_HOST_FAILURE_STATUS_FIELDS = (
+    "host_infrastructure_status",
+    "host_source_integrity_status",
+    "post_build_integrity_status",
+    "evidence_completeness_status",
+)
+
+
+def _prepare_stdout_result(evidence_dir: Path, mode: str, request_id: str):
+    """One evaluation shared by both frames. None means exit 2 and no frame.
+
+    The returned ceiling is the existing computation. Host-failure capping is
+    applied only by the full emitter, after this returns.
+    """
     before = _stdout_v1_snapshot(evidence_dir)
     errors, ceiling = _evaluate_dir(evidence_dir, mode=mode)
     after = _stdout_v1_snapshot(evidence_dir)
     if before != after:
         print("Validator result unavailable: binding changed during evaluation", file=sys.stderr)
-        return 2
+        return None
     if ceiling is not None and ceiling not in ("PASS", "PARTIAL", "FAIL", "INDETERMINATE"):
         raise ValueError("invalid internal computed ceiling")
     if not errors and ceiling is None:
@@ -4036,11 +4144,10 @@ def _main_stdout_v1(evidence_dir: Path, mode: str, request_id: str) -> int:
         "ceiling_state": "NOT_COMPUTED" if ceiling is None else "COMPUTED",
         "computed_ceiling": ceiling,
     }
-    # Assemble completely before writing any frame. Exceptions/interruptions in
-    # evaluation emit no frame; interrupted writes cannot produce a complete frame.
-    frame = ("WEAVER_FORGE_VALIDATOR_RESULT_BEGIN v1\n"
-             + json.dumps(result, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
-             + "\nWEAVER_FORGE_VALIDATOR_RESULT_END v1\n")
+    return before, errors, result
+
+
+def _write_structural_preamble(errors: list[str], mode: str) -> None:
     if errors:
         print("STRUCTURAL VALIDATION: FAIL")
         for error in errors:
@@ -4052,7 +4159,64 @@ def _main_stdout_v1(evidence_dir: Path, mode: str, request_id: str) -> int:
                 " (final-submission structural PASS; not Independent Witness PASS; not final eligibility; not READY; not rc5 readiness)")
         print(f"STRUCTURAL VALIDATION: PASS{note}")
         print("Structural PASS does not prove execution, independence, or truthfulness.")
+
+
+def _evaluated_host_failure(raw: bytes | None) -> bool:
+    """True only when a decoded host-outcome field is exactly FAILED.
+
+    Missing, undecodable, or merely diagnostic bytes do not invent a cap.
+    INCOMPLETE is not FAILED.
+    """
+    if not isinstance(raw, bytes):
+        return False
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeError:
+        return False
+    fields, _diagnostics = parse_kv(text, HOST_OUTCOME_INGESTION_NAME)
+    return any(fields.get(name) == "FAILED" for name in _HOST_FAILURE_STATUS_FIELDS)
+
+
+def _main_stdout_v1(evidence_dir: Path, mode: str, request_id: str) -> int:
+    """Opt-in structural transport, not a complete authoritative result tuple."""
+    prepared = _prepare_stdout_result(evidence_dir, mode, request_id)
+    if prepared is None:
+        return 2
+    _before, errors, result = prepared
+    # Assemble completely before writing any frame. Exceptions/interruptions in
+    # evaluation emit no frame; interrupted writes cannot produce a complete frame.
+    frame = ("WEAVER_FORGE_VALIDATOR_RESULT_BEGIN v1\n"
+             + json.dumps(result, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
+             + "\nWEAVER_FORGE_VALIDATOR_RESULT_END v1\n")
+    _write_structural_preamble(errors, mode)
     # A future consumer must also verify process exit; hashes are not signatures.
+    sys.stdout.write(frame)
+    return 1 if errors else 0
+
+
+def _main_stdout_full_v1(evidence_dir: Path, mode: str, request_id: str) -> int:
+    """Sibling full frame. Does not widen v1, write evidence, or fill a missing ceiling."""
+    prepared = _prepare_stdout_result(evidence_dir, mode, request_id)
+    if prepared is None:
+        return 2
+    before, errors, result = prepared
+    ceiling = result["computed_ceiling"]
+    capped = ceiling
+    if _evaluated_host_failure(before.get("host_outcome_bytes")) and ceiling is not None:
+        capped = dxt.strictest_ceiling(ceiling, "INDETERMINATE")
+    if capped is None:
+        status = None
+    elif not errors and capped == "PASS":
+        status = "PASS"
+    else:
+        status = "FAILED"
+    full = dict(result)
+    full["computed_ceiling"] = capped
+    full["validator_status"] = status
+    frame = ("WEAVER_FORGE_VALIDATOR_RESULT_BEGIN full-v1\n"
+             + json.dumps(full, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
+             + "\nWEAVER_FORGE_VALIDATOR_RESULT_END full-v1\n")
+    _write_structural_preamble(errors, mode)
     sys.stdout.write(frame)
     return 1 if errors else 0
 
@@ -4102,8 +4266,8 @@ def main(argv: list[str] | None = None) -> int:
             f"{ACTIVE_REGISTER_VERSION}. Active version cannot be requested here."
         ),
     )
-    parser.add_argument("--result-format", choices=("framed-json-v1",), default=None,
-                        help="Opt-in structural-evaluation stdout transport (not Contract result)")
+    parser.add_argument("--result-format", choices=("framed-json-v1", "framed-json-full-v1"), default=None,
+                        help="Opt-in stdout frame. v1 is structural only. full-v1 adds validator-owned status")
     parser.add_argument("--result-request-id", default=None,
                         help="Required with --result-format: 32 lowercase hexadecimal characters")
     args = parser.parse_args(argv)
@@ -4124,8 +4288,10 @@ def main(argv: list[str] | None = None) -> int:
     else:
         selected_mode = DEFAULT_MODE_COMPATIBILITY_ALIAS
 
-    if args.result_format is not None:
+    if args.result_format == "framed-json-v1":
         return _main_stdout_v1(args.evidence_dir.resolve(), selected_mode, args.result_request_id)
+    if args.result_format == "framed-json-full-v1":
+        return _main_stdout_full_v1(args.evidence_dir.resolve(), selected_mode, args.result_request_id)
 
     errors = validate_dir(
         args.evidence_dir.resolve(),

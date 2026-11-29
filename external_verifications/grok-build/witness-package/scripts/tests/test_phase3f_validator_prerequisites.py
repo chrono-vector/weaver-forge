@@ -54,6 +54,78 @@ def _read_current_field(path: Path, key: str) -> str:
         raise AssertionError(f"{path.name}: expected exactly one {key}")
     return values[0]
 
+_HISTORICAL_STATEMENT_SHA256 = "53fb09d9d643a63232404a6d68a3147d9455472bc3f8603bf6195ca9b7f2728b"
+_HISTORICAL_STATEMENT_IDENTITY = "8febcd5f5fa32198e415934f4bcc13619bdb1d559f79b5afca234c27d8f8281c"
+_CURRENT_STATEMENT_SHA256 = "5319d984c825f4b285ffd20f183e1c82ce2f2e6c6e97125767c10846d13676d0"
+_CURRENT_STATEMENT_IDENTITY = "b0a6aaa4911f7e85051f26c4851661aa501e393c97d6d2064464c679b81e5fb9"
+_FINAL_OVERLAY_FILES = ("WITNESS_STATEMENT.md", "WITNESS_VERDICT.md")
+
+
+def _kv_fields(raw: bytes) -> dict[str, str]:
+    fields: dict[str, str] = {}
+    for line in raw.decode("utf-8").splitlines():
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        if key in fields:
+            raise AssertionError("duplicate field " + key)
+        fields[key] = value
+    return fields
+
+
+def apply_current_final_success_base(historical: dict[str, bytes]) -> dict[str, bytes]:
+    """Working-tree rc6-r6 final statement is the success base.
+
+    Commit 319c6dcb tree 670f818 is only the historical predecessor. Its
+    statement still names execution_timing_source_file=BUILD_TIMING.txt and
+    is not validated as success. This function does not write that commit,
+    the historical fixture, or the frozen schema.
+
+    Active schema_register_version stays rc6.5. The working-tree register's
+    sole legal timing source is DOCKER_EXIT_CODE.txt. That in-place change
+    is not backward compatible with older rc6.5 statements. A later legal-value
+    change needs a new schema id or an explicit decision; the fixture bytes
+    and the two current pins below move together.
+    """
+    historical_statement = historical["WITNESS_STATEMENT.md"]
+    if hashlib.sha256(historical_statement).hexdigest() != _HISTORICAL_STATEMENT_SHA256:
+        raise AssertionError("historical statement bytes changed")
+    if b"execution_timing_source_file=BUILD_TIMING.txt\n" not in historical_statement:
+        raise AssertionError("historical statement no longer names BUILD_TIMING.txt")
+    identity_line = f"statement_identity_sha256={_HISTORICAL_STATEMENT_IDENTITY}\n".encode()
+    if identity_line not in historical_statement:
+        raise AssertionError("historical statement identity changed")
+    root = TESTS_DIR / "fixtures" / "rc6-r6-synthetic-final"
+    current = dict(historical)
+    for name in _FINAL_OVERLAY_FILES:
+        live = (root / name).read_bytes()
+        if b"\r" in live or live == historical[name]:
+            raise AssertionError(name)
+        current[name] = live
+    statement = _kv_fields(current["WITNESS_STATEMENT.md"])
+    verdict = _kv_fields(current["WITNESS_VERDICT.md"])
+    allowed = load_active_register().legal_values("WITNESS_STATEMENT.md", "final-submission")
+    if allowed["execution_timing_source_file"] != ("DOCKER_EXIT_CODE.txt",):
+        raise AssertionError(allowed["execution_timing_source_file"])
+    if statement["execution_timing_source_file"] != allowed["execution_timing_source_file"][0]:
+        raise AssertionError(statement["execution_timing_source_file"])
+    if statement["execution_timing_source_start_field"] != allowed["execution_timing_source_start_field"][0]:
+        raise AssertionError(statement["execution_timing_source_start_field"])
+    if statement["execution_timing_source_end_field"] != allowed["execution_timing_source_end_field"][0]:
+        raise AssertionError(statement["execution_timing_source_end_field"])
+    import statement_binding as sb
+    identity = sb.compute_statement_identity_sha256(statement)
+    if statement["statement_identity_sha256"] != identity or identity != _CURRENT_STATEMENT_IDENTITY:
+        raise AssertionError(identity)
+    statement_sha = hashlib.sha256(current["WITNESS_STATEMENT.md"]).hexdigest()
+    if statement_sha != _CURRENT_STATEMENT_SHA256:
+        raise AssertionError(statement_sha)
+    if verdict["statement_identity_sha256"] != identity:
+        raise AssertionError(verdict["statement_identity_sha256"])
+    if verdict["witness_statement_sha256"] != statement_sha:
+        raise AssertionError(verdict["witness_statement_sha256"])
+    return current
+
 
 class Phase3FValidatorPrerequisites(unittest.TestCase):
     def setUp(self) -> None:
@@ -91,9 +163,10 @@ class Phase3FValidatorPrerequisites(unittest.TestCase):
     def _derive_current_fixture(self, mode: str, *, eligibility_negative: bool = False) -> Path:
         """Stage 2A recipe v1: fixed blob payload, then manifest, then binding.
 
-        Only the two derived seal files differ for a positive control. The
-        negative control additionally changes exactly one Host-owned value.
-        No source fixture or historical builder is edited or normalized.
+        host-preliminary stays on the fixed Git blobs. final-submission keeps
+        tree 670f818 as the historical predecessor and overlays the working-tree
+        statement and verdict. The negative control still changes exactly one
+        Host-owned value. No source fixture or historical builder is edited.
         """
         commit = "319c6dcb92c5152225076b99a465436ba55924b3"
         package = "external_verifications/grok-build/witness-package/"
@@ -138,6 +211,9 @@ class Phase3FValidatorPrerequisites(unittest.TestCase):
             self.assertEqual(self._fixed_git("rev-parse", commit + ":" + source_path).decode().strip(), tree_oid)
             self.assertEqual(self._fixed_git("rev-parse", commit + ":" + package + "schemas/canonical_schema_register_rc6.json").decode().strip(), schema_oid)
             schema = read_blob(schema_oid)
+            # This rc6.5 is commit 319c6dcb's schema blob, not the working-tree
+            # legal value. The active legal timing source is applied in
+            # apply_current_final_success_base.
             self.assertEqual(json.loads(schema)["schema_register_version"], "rc6.5")
             self.assertEqual(v.SCHEMA_REGISTER_VERSION, "rc6.5")
             audit["schema"] = {"blob_oid": schema_oid, "raw_sha256": digest(schema), "version": "rc6.5"}
@@ -172,6 +248,16 @@ class Phase3FValidatorPrerequisites(unittest.TestCase):
             self.assertEqual(len(sources), file_count)
             self.assertTrue(excluded <= sources.keys())
             audit["checks"]["fixed_input_identity_and_paths"] = True
+            if mode == "final-submission":
+                sources = apply_current_final_success_base(sources)
+                for name in _FINAL_OVERLAY_FILES:
+                    audit["sources"][name] = {
+                        "blob_oid": "working-tree",
+                        "raw_sha256": digest(sources[name]),
+                        "bytes": len(sources[name]),
+                    }
+                audit["success_base"] = "working-tree-rc6-r6-synthetic-final"
+                audit["historical_tree_not_success_base"] = tree_oid
 
             payload = {name: raw for name, raw in sources.items() if name not in excluded}
             host = fields(payload[HOST])
@@ -189,9 +275,11 @@ class Phase3FValidatorPrerequisites(unittest.TestCase):
                 for record in (statement, verdict):
                     self.assertEqual(record["deviations_sha256"], dev_sha)
                     self.assertEqual(record["redactions_index_sha256"], idx_sha)
-                    self.assertEqual(record["statement_identity_sha256"], "8febcd5f5fa32198e415934f4bcc13619bdb1d559f79b5afca234c27d8f8281c")
+                    self.assertEqual(record["statement_identity_sha256"], _CURRENT_STATEMENT_IDENTITY)
+                import statement_binding as sb
+                self.assertEqual(statement["statement_identity_sha256"], sb.compute_statement_identity_sha256(statement))
                 stmt_sha = digest(payload["WITNESS_STATEMENT.md"])
-                self.assertEqual(stmt_sha, "53fb09d9d643a63232404a6d68a3147d9455472bc3f8603bf6195ca9b7f2728b")
+                self.assertEqual(stmt_sha, _CURRENT_STATEMENT_SHA256)
                 self.assertEqual(verdict["witness_statement_sha256"], stmt_sha)
                 self.assertEqual(fields(payload["DEVIATIONS.txt"])["preliminary_deviations_sha256"], "e5fa05d7cd64c68cd782c37d571bf3e90da80a95d6a88a59e6fc73a0f2b98733")
                 audit["known_final_deviations_sha256"] = dev_sha
@@ -218,6 +306,9 @@ class Phase3FValidatorPrerequisites(unittest.TestCase):
             expected_lines = [digest(payload[name]) + "  ./" + name for name in sorted(payload)]
             expected_manifest = ("\n".join(expected_lines) + "\n").encode("ascii")
             self.assertEqual(manifest.read_bytes(), expected_manifest)
+            if mode == "final-submission":
+                live_manifest = (TESTS_DIR / "fixtures" / fixture / manifest_name).read_bytes()
+                self.assertEqual(manifest.read_bytes(), live_manifest)
             manifest_sha = digest(manifest.read_bytes())
             template = sources[binding_name]
             binding, count = re.subn(
@@ -229,6 +320,9 @@ class Phase3FValidatorPrerequisites(unittest.TestCase):
             with (tree / binding_name).open("xb") as handle:
                 handle.write(binding)
             self.assertEqual(fields(binding)["final_manifest_sha256"], manifest_sha)
+            if mode == "final-submission":
+                live_binding = (TESTS_DIR / "fixtures" / fixture / binding_name).read_bytes()
+                self.assertEqual((tree / binding_name).read_bytes(), live_binding)
             # Independent line-wise comparison: only the one permitted template field changes.
             old_lines, new_lines = template.splitlines(keepends=True), binding.splitlines(keepends=True)
             self.assertEqual(len(old_lines), len(new_lines))
@@ -659,7 +753,9 @@ class Phase3FValidatorPrerequisites(unittest.TestCase):
         import tokenize
 
         permitted = ["WEAVER_FORGE_VALIDATOR_RESULT_BEGIN v1\n",
-                     "\nWEAVER_FORGE_VALIDATOR_RESULT_END v1\n"]
+                     "\nWEAVER_FORGE_VALIDATOR_RESULT_END v1\n",
+                     "WEAVER_FORGE_VALIDATOR_RESULT_BEGIN full-v1\n",
+                     "\nWEAVER_FORGE_VALIDATOR_RESULT_END full-v1\n"]
         markers = []
         for token in tokenize.generate_tokens(io.StringIO(src).readline):
             if "VALIDATOR_RESULT" in token.string:

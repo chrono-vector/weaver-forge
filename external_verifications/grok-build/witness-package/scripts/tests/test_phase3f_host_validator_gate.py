@@ -231,16 +231,35 @@ class Phase3FHostValidatorGateTests(unittest.TestCase):
             )
 
     def _install_mock_validator(
-        self, *, exit_code: int, stdout: str, stderr: str = ""
+        self, *, exit_code: int, stdout: str, stderr: str = "", framed: bool = True
     ) -> None:
         # Fixture validator: controlled output only; never touches evidence.
         self.mock_validator.write_text(
             textwrap.dedent(
                 f"""\
                 #!/usr/bin/env python3
-                import sys
+                import sys, json, hashlib
+                from pathlib import Path
                 sys.stdout.write({stdout!r})
                 sys.stderr.write({stderr!r})
+                if {framed!r} and {stdout!r} in ({PASS_LINE + chr(10)!r}, {FAIL_LINE + chr(10)!r}):
+                    def sha(p): return hashlib.sha256(p.read_bytes()).hexdigest()
+                    e = Path(sys.argv[sys.argv.index('--host-preliminary') + 1]).resolve()
+                    request = sys.argv[sys.argv.index('--result-request-id') + 1]
+                    register = Path({str(SCRIPTS_DIR.parent / 'schemas/canonical_schema_register_rc6.json')!r})
+                    failed = {stdout!r} == {FAIL_LINE + chr(10)!r}
+                    obj = dict(format_version=1, result_scope='structural-evaluation', mode='host-preliminary',
+                        request_id=request, binding_status='BOUND', structural_status='FAIL' if failed else 'PASS',
+                        error_count=1 if failed else 0, ceiling_state='COMPUTED', computed_ceiling='PASS',
+                        validator_status='FAILED' if failed else 'PASS',
+                        binding=dict(evidence_dir=str(e), run_id='phase3f-b-test-run',
+                            manifest_sha256=sha(e / 'EVIDENCE_MANIFEST.sha256'),
+                            final_binding_sha256=sha(e / 'WEAVER_FORGE_FINAL_BINDING.txt'),
+                            validator_script_sha256=sha(Path(__file__)), schema_register_version='rc6.5',
+                            schema_register_sha256=sha(register)))
+                    print('WEAVER_FORGE_VALIDATOR_RESULT_BEGIN full-v1')
+                    print(json.dumps(obj))
+                    print('WEAVER_FORGE_VALIDATOR_RESULT_END full-v1')
                 raise SystemExit({exit_code})
                 """
             ),
@@ -314,8 +333,10 @@ class Phase3FHostValidatorGateTests(unittest.TestCase):
             encoding="utf-8",
             newline="\n",
         )
+        (self.evidence / "WEAVER_FORGE_PACKAGE_IDENTITY.txt").write_text('run_id=phase3f-b-test-run\n', encoding='utf-8')
+        (self.evidence / "WEAVER_FORGE_FINAL_BINDING.txt").write_text('run_id=phase3f-b-test-run\n', encoding='utf-8')
         (self.evidence / "BUILD_EXIT_CODE.txt").write_text(
-            "evidence_schema_version=1\nstatus=OK\noutcome=CARGO_SUCCEEDED_ARTIFACT_PRESENT\n",
+            "evidence_schema_version=1\nstatus=OK\nrun_id=phase3f-b-test-run\noutcome=CARGO_SUCCEEDED_ARTIFACT_PRESENT\n",
             encoding="utf-8",
             newline="\n",
         )
@@ -344,6 +365,7 @@ class Phase3FHostValidatorGateTests(unittest.TestCase):
             HOST_VALIDATOR_DIR={shlex.quote(self.validator_dir_rel)}
             VALIDATOR_SCRIPT={shlex.quote(self.ws_rel + "/mock_validate_witness_evidence.py")}
             HOST_PYTHON={shlex.quote(self._host_python_bash_path())}
+            HOST_VALIDATOR_TEST_MODE=YES
             RUN_ID=phase3f-b-test-run
             DOCKER_EXIT=0
             OUTCOME=CARGO_SUCCEEDED_ARTIFACT_PRESENT
@@ -375,14 +397,18 @@ class Phase3FHostValidatorGateTests(unittest.TestCase):
         text = self.cmd_log.read_text(encoding="utf-8")
         self.assertEqual(text, "", f"prohibited command invoked: {text!r}")
 
+    def _capture_path(self, name):
+        candidates = [p for p in self.validator_dir.rglob(name) if p.parent != self.validator_dir]
+        return max(candidates, key=lambda p: p.stat().st_mtime_ns) if candidates else self.validator_dir / name
+
     def _result_path(self) -> Path:
-        return self.validator_dir / "VALIDATOR_RESULT.txt"
+        return self._capture_path('VALIDATOR_RESULT.txt')
 
     def _stdout_path(self) -> Path:
-        return self.validator_dir / "VALIDATOR_STDOUT.txt"
+        return self._capture_path('VALIDATOR_STDOUT.txt')
 
     def _stderr_path(self) -> Path:
-        return self.validator_dir / "VALIDATOR_STDERR.txt"
+        return self._capture_path('VALIDATOR_STDERR.txt')
 
     # ------------------------------------------------------------------
     # Lifecycle / invocation shape
@@ -444,7 +470,7 @@ class Phase3FHostValidatorGateTests(unittest.TestCase):
         self.assertEqual(_read_kv(self._result_path(), "record_owner"), "host")
         self.assertEqual(_read_kv(self._result_path(), "schema_version"), "1")
 
-    def test_05_stale_result_removed_before_invocation(self) -> None:
+    def test_05_stale_result_preserved_but_not_reused(self) -> None:
         stale = self._result_path()
         stale.write_text("schema_version=1\nrun_id=STALE\n", encoding="utf-8", newline="\n")
         (self.validator_dir / "VALIDATOR_STDOUT.txt").write_text("STALE\n", encoding="utf-8")
@@ -460,6 +486,8 @@ class Phase3FHostValidatorGateTests(unittest.TestCase):
         self.assertIn("RUN=phase3f-b-test-run", cp.stdout)
         self.assertNotIn("STALE", self._stdout_path().read_text(encoding="utf-8"))
         self.assertNotEqual(_read_kv(self._result_path(), "run_id"), "STALE")
+        self.assertEqual(_read_kv(stale, 'run_id'), 'STALE')
+        self.assertNotEqual(stale, self._result_path())
 
     # ------------------------------------------------------------------
     # Structural PASS / FAIL parse + process exit coupling
@@ -498,7 +526,7 @@ class Phase3FHostValidatorGateTests(unittest.TestCase):
         self.assertEqual(cp.returncode, 0, cp.stderr + cp.stdout)
         self.assertIn("INV=1", cp.stdout)
         self.assertIn("PASS=no", cp.stdout)
-        self.assertIn("REASON=structural_pass_missing", cp.stdout)
+        self.assertIn("REASON=frame_boundary", cp.stdout)
 
     def test_08_pass_text_with_nonzero_exit_rejected(self) -> None:
         self._install_mock_validator(exit_code=1, stdout=PASS_LINE + "\n")
@@ -519,7 +547,7 @@ class Phase3FHostValidatorGateTests(unittest.TestCase):
         self.assertEqual(cp.returncode, 0, cp.stderr + cp.stdout)
         self.assertIn("INV=1", cp.stdout)
         self.assertIn("GATE=no", cp.stdout)
-        self.assertIn("REASON=validator_process_nonzero", cp.stdout)
+        self.assertIn("REASON=exit_consistency", cp.stdout)
 
     def test_09_structural_fail_rejected(self) -> None:
         self._install_mock_validator(exit_code=1, stdout=FAIL_LINE + "\n")
@@ -558,8 +586,8 @@ class Phase3FHostValidatorGateTests(unittest.TestCase):
         )
         self.assertEqual(cp.returncode, 0, cp.stderr + cp.stdout)
         self.assertIn("INV=1", cp.stdout)
-        self.assertIn("STATUS=CONTRADICTORY", cp.stdout)
-        self.assertIn("REASON=contradictory_pass_fail", cp.stdout)
+        self.assertIn("STATUS=ABSENT", cp.stdout)
+        self.assertIn("REASON=frame_boundary", cp.stdout)
 
     def test_11_arbitrary_pass_word_not_accepted(self) -> None:
         self._install_mock_validator(
@@ -579,7 +607,7 @@ class Phase3FHostValidatorGateTests(unittest.TestCase):
         )
         self.assertEqual(cp.returncode, 0, cp.stderr + cp.stdout)
         self.assertIn("INV=1", cp.stdout)
-        self.assertIn("REASON=structural_pass_missing", cp.stdout)
+        self.assertIn("REASON=frame_boundary", cp.stdout)
 
     def test_12_missing_validator_script_rejected(self) -> None:
         body = textwrap.dedent(
@@ -601,7 +629,8 @@ class Phase3FHostValidatorGateTests(unittest.TestCase):
         self.assertTrue(self._result_path().is_file())
 
     def test_13_invocation_failure_rejected(self) -> None:
-        # Non-delegating failing interpreter stub (does not call real python/docker/etc.).
+        # A managed child with abnormal exit must not create an observation.
+        self.mock_validator.write_text('import os; os._exit(127)\n', encoding='utf-8')
         bad_py = self.workspace / "bad_python"
         _write_executable(
             bad_py,
@@ -615,7 +644,6 @@ class Phase3FHostValidatorGateTests(unittest.TestCase):
         )
         body = textwrap.dedent(
             f"""\
-            HOST_PYTHON={shlex.quote(self.ws_rel + "/bad_python")}
             set +e
             invoke_host_preliminary_validator
             inv=$?
@@ -628,6 +656,8 @@ class Phase3FHostValidatorGateTests(unittest.TestCase):
         self.assertEqual(cp.returncode, 0, cp.stderr + cp.stdout)
         self.assertIn("INV=1", cp.stdout)
         self.assertIn("RC=127", cp.stdout)
+        self.assertEqual(_read_kv(self._result_path(), 'error_reason'), 'process_exit')
+        self.assertTrue(_read_kv(self._result_path(), 'invocation_finished_utc'))
 
     def test_14_missing_capture_rejected(self) -> None:
         # Simulate capture missing by pointing stdout path to a non-writable situation

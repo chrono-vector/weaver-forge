@@ -79,8 +79,9 @@ EFFECTIVE_EXPECTED_DOTSLASH_VERSION="${EXPECTED_DOTSLASH_VERSION:-${CANONICAL_EX
 WEAVER_FORGE_EXTERNAL_EXPECTED_COMMIT="${WEAVER_FORGE_EXTERNAL_EXPECTED_COMMIT:-}"
 
 # ---------------------------------------------------------------------------
-# Mandatory automated evidence files (initialized to NOT_REACHED before any
-# fallible host/container operation; see init_mandatory_evidence()).
+# Mandatory automated evidence files. init_mandatory_evidence writes a
+# NOT_REACHED placeholder only for the host-owned names. The container-owned
+# names below are not created by the host.
 # ---------------------------------------------------------------------------
 readonly MANDATORY_EVIDENCE_FILES=(
   WEAVER_FORGE_PACKAGE_IDENTITY.txt
@@ -102,6 +103,21 @@ readonly MANDATORY_EVIDENCE_FILES=(
   ARTIFACT_IDENTITY.txt
   STATIC_ARTIFACT_INSPECTION.txt
   POST_BUILD_INTEGRITY.txt
+)
+
+# Same ten names skipped by finalize_pre_docker_infrastructure_failure.
+# Host does not generate, fill, or overwrite these files.
+readonly CONTAINER_OWNED_EVIDENCE_FILES=(
+  BOOTSTRAP.txt
+  CLEAN_TARGET_PROOF.txt
+  BUILD_COMMAND.txt
+  BUILD_ENVIRONMENT.txt
+  BUILD_STDOUT.txt
+  BUILD_STDERR.txt
+  BUILD_EXIT_CODE.txt
+  BUILD_TIMING.txt
+  ARTIFACT_IDENTITY.txt
+  STATIC_ARTIFACT_INSPECTION.txt
 )
 
 # Closed auxiliary-file allow-list (RC3B-021): the ONLY host-written files under
@@ -216,6 +232,15 @@ HOST_FINALIZING_IN_PROGRESS="NO"
 HOST_OUTCOME_INGESTION_WRITTEN="NO"
 HOST_OUTCOME_INGESTION_FINGERPRINT=""
 HOST_MAIN_ACTIVE="NO"
+HOST_EVIDENCE_PHASE="OPEN"
+HOST_ADAPTER_PID=""
+HOST_BOUND_TIMER_PID=""
+HOST_BOUND_WAIT_STATUS=""
+# Pids this shell has observed alive. Cleared when that pid is judged finished.
+HOST_PIDS_SEEN_ALIVE=""
+HOST_NATIVE_PARENT_PID=""
+HOST_NATIVE_PARENT_CREATION=""
+HOST_BOUND_OBSERVATION="no"
 HOST_TERMINAL_HANDLED="NO"
 HOST_SIGNAL_NAME="NONE"
 HOST_INCOMPLETE_MARKER_PATH=""
@@ -306,6 +331,20 @@ write_not_reached() {
   } > "${path}"
 }
 
+# Host-owned mandatory placeholders only. Container-owned files stay absent
+# until the container script creates them. Safe to call from a sourced test.
+init_mandatory_evidence() {
+  local f co skip
+  for f in "${MANDATORY_EVIDENCE_FILES[@]}"; do
+    skip=0
+    for co in "${CONTAINER_OWNED_EVIDENCE_FILES[@]}"; do
+      [[ "${f}" == "${co}" ]] && skip=1 && break
+    done
+    [[ "${skip}" -eq 1 ]] && continue
+    write_not_reached "${EVIDENCE_DIR}/${f}"
+  done
+}
+
 # Phase 4-S2: outcome-specific NOT_APPLICABLE terminal for BOOTSTRAP /
 # BUILD_COMMAND / BUILD_ENVIRONMENT. Initialization may still use
 # write_not_reached; finalized S2 packages must not retain raw NOT_REACHED.
@@ -329,6 +368,7 @@ write_s2_not_applicable_terminal() {
 # Phase 4-S2: exact HOST_RUN_METADATA append-entry grammar (owner=host).
 # Required key order is normative; unknown keys are rejected by the validator.
 append_host_run_metadata_entry() {
+  [[ "${HOST_EVIDENCE_PHASE:-OPEN}" == "OPEN" ]] || return 1
   local entry_kind="$1"
   local payload="$2"
   local target="${EVIDENCE_DIR}/HOST_RUN_METADATA.txt"
@@ -421,6 +461,9 @@ is_safe_token() {
 write_evidence_file_atomic() {
   local dest="$1"
   local dir base tmp
+  if [[ "${HOST_EVIDENCE_PHASE:-OPEN}" != "OPEN" ]]; then
+    [[ "${HOST_EVIDENCE_PHASE}" == "MANIFEST_READY" && "${dest##*/}" == "${FINAL_BINDING_FILE_NAME}" ]] || return 1
+  fi
   if [[ -z "${dest}" ]]; then
     echo "write_evidence_file_atomic: empty destination" >&2
     return 1
@@ -1540,14 +1583,16 @@ invalidate_host_validator_artifacts() {
   if ! dir="$(resolve_host_validator_dir)"; then
     return 1
   fi
-  mkdir -p "${dir}" || return 1
+  local py
+  py="$(resolve_host_python)" || return 1
+  VALIDATOR_REQUEST_ID="$("${py}" -E -s -B -c 'import secrets; print(secrets.token_hex(16))')" || return 1
+  [[ "${VALIDATOR_REQUEST_ID}" =~ ^[0-9a-f]{32}$ ]] || return 1
+  dir="${dir}/${VALIDATOR_REQUEST_ID}"
+  # Allocation is outside evidence, rejects reparse ancestors and is exclusive.
+  "${py}" -E -s -B "${SCRIPT_DIR}/host_validator_invocation.py" \
+    --parent-pid 0 --allocate --workspace "${dir}" --evidence "${EVIDENCE_DIR}" || return 1
   HOST_VALIDATOR_DIR="${dir}"
-  rm -f -- \
-    "${dir}/${VALIDATOR_RESULT_FILE_NAME}" \
-    "${dir}/${VALIDATOR_STDOUT_FILE_NAME}" \
-    "${dir}/${VALIDATOR_STDERR_FILE_NAME}"
-  # Invalidate any leftover atomic temp fragments for this basename.
-  rm -f -- "${dir}/.tmp.${VALIDATOR_RESULT_FILE_NAME}."* 2>/dev/null || true
+  HOST_BOUND_OBSERVATION="no"
   VALIDATOR_RESULT_PATH="${dir}/${VALIDATOR_RESULT_FILE_NAME}"
   VALIDATOR_STDOUT_PATH="${dir}/${VALIDATOR_STDOUT_FILE_NAME}"
   VALIDATOR_STDERR_PATH="${dir}/${VALIDATOR_STDERR_FILE_NAME}"
@@ -1715,6 +1760,10 @@ verify_host_validator_result_bindings() {
     VALIDATOR_ERROR_REASON="stderr_capture_altered"
     return 1
   fi
+  if ! cmp -s "${result_path}" <(_host_validator_result_body); then
+    VALIDATOR_ERROR_REASON="validator_result_fields_mismatch"
+    return 1
+  fi
   return 0
 }
 
@@ -1722,15 +1771,23 @@ verify_host_validator_result_bindings() {
 # Always attempts to write VALIDATOR_RESULT (errexit cannot bypass recording).
 # Does not modify EVIDENCE_DIR after invocation. Never called from failure finalizers.
 invoke_host_preliminary_validator() {
-  local py script manifest_path saved_errexit=0
+  local py script manifest_path
   HOST_VALIDATOR_GATE_OK="no"
+  HOST_BOUND_OBSERVATION="no"
+  VALIDATOR_STRUCTURAL_PASS="no"
+  VALIDATOR_STRUCTURAL_STATUS="ABSENT"
+  VALIDATOR_PROCESS_EXIT_CODE="not_started"
   PRELIMINARY_SUCCESS_ELIGIBLE="NO"
+  if [[ "${HOST_MAIN_ACTIVE}" == "YES" && -n "${HOST_PYTHON:-}" ]]; then
+    VALIDATOR_ERROR_REASON="untrusted_override"
+    return 1
+  fi
 
   if ! invalidate_host_validator_artifacts; then
     VALIDATOR_FAILURE_STAGE="validator_workspace"
     VALIDATOR_ERROR_REASON="validator_workspace_unavailable"
     VALIDATOR_PROCESS_EXIT_CODE="not_started"
-    write_host_validator_result_record || true
+    # Never overwrite a previous invocation's record after allocation failure.
     return 1
   fi
 
@@ -1779,23 +1836,65 @@ invoke_host_preliminary_validator() {
     return 1
   fi
 
-  VALIDATOR_COMMAND="${py} ${VALIDATOR_SCRIPT} --host-preliminary ${EVIDENCE_DIR}"
+  VALIDATOR_COMMAND=""  # filled from the actual Win32 command line, never frame data
   VALIDATOR_FAILURE_STAGE="validator_invocation"
   VALIDATOR_INVOCATION_STARTED_UTC="$(utc_now)"
 
-  # Capture exit even under set -e; always record result afterward.
-  if [[ $- == *e* ]]; then
-    saved_errexit=1
-    set +e
+  # Conditional wait captures nonzero without changing the caller's errexit.
+  local native_pid creation adapter_rc control extra_args=()
+  control="${HOST_VALIDATOR_DIR}/CONTROL.txt"
+  if [[ "${HOST_MAIN_ACTIVE}" == "YES" ]]; then
+    if [[ "${VALIDATOR_SCRIPT}" != "${SCRIPT_DIR}/validate_witness_evidence.py" || -n "${HOST_PYTHON:-}" ]]; then
+      VALIDATOR_ERROR_REASON="untrusted_override"
+      return 1
+    fi
+  elif [[ "${HOST_VALIDATOR_TEST_MODE:-NO}" == "YES" ]]; then
+    extra_args=(--test-script "${VALIDATOR_SCRIPT}")
   fi
-  "${py}" "${VALIDATOR_SCRIPT}" --host-preliminary "${EVIDENCE_DIR}" \
-    >"${VALIDATOR_STDOUT_PATH}" 2>"${VALIDATOR_STDERR_PATH}"
-  VALIDATOR_PROCESS_EXIT_CODE="$?"
-  if [[ "${saved_errexit}" -eq 1 ]]; then
-    set -e
+  read -r native_pid < "/proc/$$/winpid" || return 1
+  creation="$("${py}" -E -s -B "${SCRIPT_DIR}/host_validator_invocation.py" --parent-pid "${native_pid}" --parent-token)" || return 1
+  [[ "${creation}" =~ ^[0-9]+$ ]] || return 1
+  HOST_NATIVE_PARENT_PID="${native_pid}"
+  HOST_NATIVE_PARENT_CREATION="${creation}"
+  "${py}" -E -s -B "${SCRIPT_DIR}/host_validator_invocation.py" \
+    --parent-pid "${native_pid}" --parent-creation "${creation}" \
+    --evidence "${EVIDENCE_DIR}" --run "${RUN_ID}" --request "${VALIDATOR_REQUEST_ID}" \
+    --workspace "${HOST_VALIDATOR_DIR}" "${extra_args[@]}" >"${control}" &
+  HOST_ADAPTER_PID=$!
+  local adapter_bound=915
+  if [[ "${HOST_MAIN_ACTIVE:-NO}" != "YES" && "${HOST_VALIDATOR_TEST_MODE:-NO}" == "YES" \
+        && "${HOST_ADAPTER_BOUND_SECONDS:-}" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+    adapter_bound="${HOST_ADAPTER_BOUND_SECONDS}"
   fi
+  adapter_rc=124
+  if host_bound_wait "${HOST_ADAPTER_PID}" "${adapter_bound}"; then
+    adapter_rc="${HOST_BOUND_WAIT_STATUS}"
+  else
+    echo 'ERROR: validator adapter exceeded the outer monotonic bound' >&2
+    if ! host_bounded_stop; then
+      echo 'ERROR: cancellation/reap unconfirmed; no success' >&2
+      host_kill_owned_pid "${HOST_ADAPTER_PID}"
+    fi
+    adapter_rc=124
+  fi
+  HOST_ADAPTER_PID=""
   VALIDATOR_INVOCATION_FINISHED_UTC="$(utc_now)"
-
+  VALIDATOR_PROCESS_EXIT_CODE=""
+  if [[ -f "${control}" ]]; then
+    if [[ "$(wc -l < "${control}")" -eq 1 ]]; then
+      IFS='|' read -r VALIDATOR_PROCESS_EXIT_CODE VALIDATOR_STRUCTURAL_STATUS VALIDATOR_STDOUT_SHA256 VALIDATOR_STDERR_SHA256 VALIDATOR_ERROR_REASON VALIDATOR_COMMAND < "${control}"
+    fi
+  fi
+  if [[ "${adapter_rc}" -eq 0 && "${VALIDATOR_PROCESS_EXIT_CODE}" == "0" && "${VALIDATOR_STRUCTURAL_STATUS}" == "PASS" && "${VALIDATOR_ERROR_REASON}" == "none" && -n "${VALIDATOR_COMMAND}" ]]; then
+    HOST_BOUND_OBSERVATION="yes"
+    VALIDATOR_STRUCTURAL_PASS="yes"
+  else
+    VALIDATOR_STRUCTURAL_PASS="no"
+    VALIDATOR_FAILURE_STAGE="managed_invocation"
+    [[ "${VALIDATOR_ERROR_REASON}" != "none" ]] || VALIDATOR_ERROR_REASON="structural_fail"
+    write_host_validator_result_record || true
+    return 1
+  fi
   if [[ ! -f "${VALIDATOR_STDOUT_PATH}" ]]; then
     VALIDATOR_ERROR_REASON="stdout_capture_missing"
     VALIDATOR_STRUCTURAL_STATUS="ABSENT"
@@ -1811,16 +1910,14 @@ invoke_host_preliminary_validator() {
     return 1
   fi
 
-  VALIDATOR_STDOUT_SHA256="$(sha256_of "${VALIDATOR_STDOUT_PATH}")"
-  VALIDATOR_STDERR_SHA256="$(sha256_of "${VALIDATOR_STDERR_PATH}")"
-
-  if ! parse_validator_structural_stdout "${VALIDATOR_STDOUT_PATH}"; then
-    if [[ "${VALIDATOR_FAILURE_STAGE}" == "validator_invocation" ]]; then
-      VALIDATOR_FAILURE_STAGE="structural_parse"
-    fi
-    write_host_validator_result_record || true
+  if [[ ! "${VALIDATOR_STDOUT_SHA256}" =~ ^[0-9a-f]{64}$ || ! "${VALIDATOR_STDERR_SHA256}" =~ ^[0-9a-f]{64}$ || "$(sha256_of "${VALIDATOR_STDOUT_PATH}")" != "${VALIDATOR_STDOUT_SHA256}" || "$(sha256_of "${VALIDATOR_STDERR_PATH}")" != "${VALIDATOR_STDERR_SHA256}" ]]; then
+    HOST_BOUND_OBSERVATION="no"
+    VALIDATOR_ERROR_REASON="capture_hash_mismatch"
     return 1
   fi
+
+  # No live human-readable parser fallback: adapter used the pure strict consumer.
+  [[ "${HOST_BOUND_OBSERVATION}" == "yes" ]] || return 1
 
   if [[ "${VALIDATOR_PROCESS_EXIT_CODE}" != "0" ]]; then
     VALIDATOR_STRUCTURAL_PASS="no"
@@ -1852,6 +1949,7 @@ invoke_host_preliminary_validator() {
 # Pi-adjudicated host exit 0 rule. Sets HOST_VALIDATOR_GATE_OK=yes only when all
 # required conditions hold. preliminary_success_eligible remains NO always here.
 evaluate_host_automated_structural_gate() {
+  [[ "${HOST_BOUND_OBSERVATION:-no}" == "yes" ]] || { HOST_VALIDATOR_GATE_OK="no"; return 1; }
   local host_status container_valid container_outcome post_status post_ok
   HOST_VALIDATOR_GATE_OK="no"
   PRELIMINARY_SUCCESS_ELIGIBLE="NO"
@@ -1953,56 +2051,6 @@ write_host_docker_exit_code() {
   } | write_evidence_file_atomic "${dest}"
 }
 
-# Finalize host timing facts without inventing a container outcome replacement
-# into BUILD_EXIT_CODE.txt. Preserves existing container cargo timing when present.
-write_host_build_timing_for_failure() {
-  local dest="${EVIDENCE_DIR}/BUILD_TIMING.txt"
-  local cargo_started_utc cargo_finished_utc cargo_elapsed_seconds cargo_started cargo_exit_code
-  local docker_elapsed="NOT_APPLICABLE"
-  local timing_outcome="${OUTCOME}"
-
-  if [[ "${CONTAINER_RESULT_VALID}" == "YES" && -n "${PARSED_CONTAINER_OUTCOME}" ]]; then
-    timing_outcome="${PARSED_CONTAINER_OUTCOME}"
-  elif [[ "${CONTAINER_RESULT_VALID}" != "YES" ]]; then
-    # Do not claim a fabricated container terminal outcome in timing when invalid.
-    timing_outcome="NOT_APPLICABLE"
-  fi
-
-  cargo_started_utc="$(read_first_kv "${dest}" "cargo_started_utc" "NOT_APPLICABLE")"
-  cargo_finished_utc="$(read_first_kv "${dest}" "cargo_finished_utc" "NOT_APPLICABLE")"
-  cargo_elapsed_seconds="$(read_first_kv "${dest}" "cargo_elapsed_seconds" "NOT_APPLICABLE")"
-  if [[ -n "${PARSED_CARGO_STARTED}" ]]; then
-    cargo_started="${PARSED_CARGO_STARTED}"
-  else
-    cargo_started="$(read_first_kv "${dest}" "cargo_started" "${CARGO_STARTED:-NO}")"
-  fi
-  if [[ -n "${PARSED_CARGO_EXIT_CODE}" ]]; then
-    cargo_exit_code="${PARSED_CARGO_EXIT_CODE}"
-  else
-    cargo_exit_code="$(read_first_kv "${dest}" "cargo_exit_code" "NOT_APPLICABLE")"
-  fi
-  if [[ -n "${DOCKER_STARTED_EPOCH:-}" && -n "${DOCKER_FINISHED_EPOCH:-}" ]]; then
-    docker_elapsed=$(( DOCKER_FINISHED_EPOCH - DOCKER_STARTED_EPOCH ))
-  fi
-
-  {
-    echo "evidence_schema_version=1"
-    echo "status=FAILED"
-    echo "outcome=${timing_outcome}"
-    echo "docker_started_utc=${DOCKER_STARTED_UTC:-NOT_STARTED}"
-    echo "docker_finished_utc=${DOCKER_FINISHED_UTC:-$(utc_now)}"
-    echo "docker_elapsed_seconds=${docker_elapsed}"
-    echo "cargo_started_utc=${cargo_started_utc}"
-    echo "cargo_finished_utc=${cargo_finished_utc}"
-    echo "cargo_elapsed_seconds=${cargo_elapsed_seconds}"
-    echo "cargo_started=${cargo_started}"
-    echo "cargo_exit_code=${cargo_exit_code}"
-    echo "docker_exit_code=${DOCKER_EXIT:-NOT_STARTED}"
-    echo "failure_stage=${FAILURE_STAGE}"
-    echo "container_result_error=${CONTAINER_RESULT_ERROR}"
-  } | write_evidence_file_atomic "${dest}"
-}
-
 # Centralized post-Docker host-side failure finalizer (Phase 3D).
 # Preserves all valid container-owned files. Never rewrites BUILD_EXIT_CODE.txt.
 # Always writes HOST_OUTCOME_INGESTION.txt. Returns nonzero. No validator.
@@ -2096,8 +2144,8 @@ finalize_post_docker_host_failure() {
   fi
 
   write_host_docker_exit_code || true
-  write_host_build_timing_for_failure || true
 
+  # Container-owned BUILD_TIMING.txt is not created or rewritten here.
   # Never create or rewrite BUILD_EXIT_CODE.txt here.
   if [[ -f "${build_exit_path}" ]]; then
     local build_exit_after
@@ -2715,11 +2763,11 @@ compute_verdict_ceiling() {
 }
 
 # ---------------------------------------------------------------------------
-# Evidence finalizers — guarantee no mandatory file is ever left recording
-# NOT_REACHED as its FINAL value (RC3B-007), and guarantee the container's
-# authoritative outcome (once Docker has run) is never independently
-# re-derived (RC3B-008). Both finalizers write evidence and then terminate
-# the run via abort(); neither one returns to its caller.
+# Evidence finalizers. Pre-Docker failure records host-owned observations,
+# an external incomplete marker, and a nonzero exit. It does not create,
+# rewrite, or delete container-owned evidence. Post-Docker failure keeps
+# existing container bytes and does not invent a container outcome (RC3B-008).
+# Both finalizers then terminate the run via abort(); neither returns.
 # ---------------------------------------------------------------------------
 
 # Pre-Docker infrastructure failure (RC3B-007): used for every abort path that
@@ -2809,35 +2857,22 @@ finalize_pre_docker_infrastructure_failure() {
     fi
   done
 
-  # Remaining mandatory files: rewrite empty/NOT_REACHED, and also any
-  # provisional status=OK that appeared before identity-gate closure.
-  # PLACEHOLDER_ELIGIBLE files receive S2 NOT_APPLICABLE terminals.
-  local placeholder_eligible=(
-    BOOTSTRAP.txt
-    BUILD_COMMAND.txt
-    BUILD_ENVIRONMENT.txt
-  )
+  # Container-owned files stay absent when missing and stay byte-identical
+  # when already present. Host does not mint a container terminal record.
+  local is_container_owned=0
+  local co
   for f in "${MANDATORY_EVIDENCE_FILES[@]}"; do
     is_pre_gate=0
     for path in "${pre_gate_sensitive[@]}"; do
       [[ "${f}" == "${path}" ]] && is_pre_gate=1 && break
     done
     [[ "${is_pre_gate}" -eq 1 ]] && continue
-    path="${EVIDENCE_DIR}/${f}"
-    local is_placeholder=0
-    local pe
-    for pe in "${placeholder_eligible[@]}"; do
-      [[ "${f}" == "${pe}" ]] && is_placeholder=1 && break
+    is_container_owned=0
+    for co in "${CONTAINER_OWNED_EVIDENCE_FILES[@]}"; do
+      [[ "${f}" == "${co}" ]] && is_container_owned=1 && break
     done
-    if [[ "${is_placeholder}" -eq 1 ]]; then
-      if [[ ! -s "${path}" ]] \
-        || grep -q '^status=NOT_REACHED$' "${path}" 2>/dev/null \
-        || { [[ "${IDENTITY_GATE_CLOSED}" != "yes" ]] && grep -q '^status=OK$' "${path}" 2>/dev/null; }; then
-        write_s2_not_applicable_terminal "${path}" "INFRASTRUCTURE_FAILURE" "${stage}" \
-          "pre_docker_infrastructure_failure_at_stage_${stage}"
-      fi
-      continue
-    fi
+    [[ "${is_container_owned}" -eq 1 ]] && continue
+    path="${EVIDENCE_DIR}/${f}"
     if [[ ! -s "${path}" ]] \
       || grep -q '^status=NOT_REACHED$' "${path}" 2>/dev/null \
       || { [[ "${IDENTITY_GATE_CLOSED}" != "yes" ]] && grep -q '^status=OK$' "${path}" 2>/dev/null; }; then
@@ -2857,18 +2892,8 @@ finalize_pre_docker_infrastructure_failure() {
     fi
   done
 
-  # Outcome-critical files: always rewritten authoritatively with the exact
-  # required fields, regardless of any prior placeholder state.
-  {
-    echo "evidence_schema_version=1"
-    echo "status=FAILED"
-    echo "outcome=INFRASTRUCTURE_FAILURE"
-    echo "cargo_started=NO"
-    echo "build_status=INFRASTRUCTURE_FAILURE"
-    echo "cargo_exit_code=NOT_APPLICABLE"
-    echo "failure_stage=${stage}"
-  } > "${EVIDENCE_DIR}/BUILD_EXIT_CODE.txt"
-
+  # Host observation that Docker did not start. This file is owner=host.
+  # It does not stand in for a missing container BUILD_EXIT_CODE.txt.
   {
     echo "evidence_schema_version=1"
     echo "status=FAILED"
@@ -2882,39 +2907,6 @@ finalize_pre_docker_infrastructure_failure() {
     echo "ldd_used=NO"
     echo "failure_stage=${stage}"
   } > "${EVIDENCE_DIR}/DOCKER_EXIT_CODE.txt"
-
-  {
-    echo "evidence_schema_version=1"
-    echo "status=FAILED"
-    echo "outcome=INFRASTRUCTURE_FAILURE"
-    echo "docker_started_utc=NOT_STARTED"
-    echo "docker_finished_utc=NOT_STARTED"
-    echo "docker_elapsed_seconds=NOT_APPLICABLE"
-    echo "cargo_started_utc=NOT_APPLICABLE"
-    echo "cargo_finished_utc=NOT_APPLICABLE"
-    echo "cargo_started=NO"
-    echo "cargo_exit_code=NOT_APPLICABLE"
-    echo "docker_exit_code=NOT_STARTED"
-    echo "failure_stage=${stage}"
-  } > "${EVIDENCE_DIR}/BUILD_TIMING.txt"
-
-  {
-    echo "evidence_schema_version=1"
-    echo "applicable=no"
-    echo "artifact_present=no"
-    echo "reason=pre_docker_infrastructure_failure_at_stage_${stage}"
-    echo "product_executed=NO"
-    echo "ldd_used=NO"
-  } > "${EVIDENCE_DIR}/ARTIFACT_IDENTITY.txt"
-
-  {
-    echo "evidence_schema_version=1"
-    echo "status=NOT_APPLICABLE"
-    echo "outcome=INFRASTRUCTURE_FAILURE"
-    echo "inspection_applicable=no"
-    echo "artifact_present=no"
-    echo "reason=pre_docker_infrastructure_failure_at_stage_${stage}"
-  } > "${EVIDENCE_DIR}/STATIC_ARTIFACT_INSPECTION.txt"
 
   # Phase 3E: complete host-owned FAILED POST_BUILD (never NOT_APPLICABLE final).
   prepare_failed_host_post_build_defaults
@@ -2982,27 +2974,9 @@ finalize_post_docker_unexpected_failure() {
     CARGO_STARTED="${PARSED_CARGO_STARTED}"
   fi
 
-  # Fill incomplete host-owned artifact placeholders only when still NOT_REACHED;
-  # never rewrite BUILD_EXIT_CODE.txt. POST_BUILD is finalized by
-  # finalize_post_docker_host_failure via the centralized Phase 3E writer.
-  local f path
-  for f in ARTIFACT_IDENTITY.txt STATIC_ARTIFACT_INSPECTION.txt; do
-    path="${EVIDENCE_DIR}/${f}"
-    if [[ ! -s "${path}" ]] || grep -q '^status=NOT_REACHED$' "${path}" 2>/dev/null; then
-      {
-        echo "evidence_schema_version=1"
-        echo "status=FAILED"
-        echo "applicable=no"
-        echo "inspection_applicable=no"
-        echo "artifact_present=no"
-        echo "reason=unexpected_post_docker_failure_at_stage_${stage}"
-        echo "evidence_inventory_complete=no"
-        echo "product_executed=NO"
-        echo "ldd_used=NO"
-      } | write_evidence_file_atomic "${path}"
-    fi
-  done
-
+  # ARTIFACT_IDENTITY.txt and STATIC_ARTIFACT_INSPECTION.txt are container-owned.
+  # Existing bytes stay. Absence stays absence. POST_BUILD is host-owned and
+  # is finalized by finalize_post_docker_host_failure.
   INCOMPLETE_MARKER_REASON="${INCOMPLETE_MARKER_REASON:-unexpected_host_post_docker_failure}"
   finalize_post_docker_host_failure \
     "${stage}" "${exit_code}" "${message}" \
@@ -3013,8 +2987,274 @@ finalize_post_docker_unexpected_failure() {
 # ERR / signal / EXIT traps: converge on centralized Host failure finalization.
 # Incomplete or non-final evidence can never produce Host exit zero.
 # ---------------------------------------------------------------------------
+# 0 only when `wait` on this pid cannot block. Empty State, a not-yet-listed
+# pid, a live State, and `kill -0` failure are not that proof.
+host_status_line_is_zombie() {
+  local line="${1-}" state=""
+  [[ "${line}" == State:* ]] || return 1
+  state="${line#State:}"
+  # Status uses a tab: "State:\tZ (zombie)".
+  read -r state _ <<< "${state}"
+  [[ "${state}" == "Z" ]]
+}
+
+# Git Bash drops a normal exit from /proc and does not leave State Z.
+# The job table still has the status: Done for 0, Exit N otherwise.
+# `jobs` in a command substitution omits exit 0, so this writes the listing
+# from the current shell. The same listing is the decision; a later `jobs`
+# call omits dead jobs this one already showed. Running and Stopped are not
+# finished. `wait` on Done or Exit returns at once and still has the status.
+host_job_has_exited() {
+  local pid="$1" line="" dir="" tmp="" found=1
+  [[ "${pid}" =~ ^[0-9]+$ ]] || return 1
+  if [[ -n "${TMP_DIR:-}" && -d "${TMP_DIR}" ]]; then
+    dir="${TMP_DIR}"
+  elif [[ -n "${TMPDIR:-}" && -d "${TMPDIR}" ]]; then
+    dir="${TMPDIR}"
+  elif [[ -d /tmp ]]; then
+    dir="/tmp"
+  else
+    return 1
+  fi
+  tmp="${dir}/wt-host-job-$$.lst"
+  if ! jobs -l > "${tmp}" 2>/dev/null; then
+    rm -f "${tmp}" || true
+    return 1
+  fi
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    # Status field only. A command line that contains the pid must not match.
+    if [[ "${line}" =~ ^\[[0-9]+\][+-]?[[:space:]]+"${pid}"[[:space:]]+(Done|Exit)([^0-9]|$) ]]; then
+      found=0
+      break
+    fi
+  done < "${tmp}"
+  rm -f "${tmp}" || true
+  return "${found}"
+}
+
+# Seen-alive is recorded only after kill -0 succeeds. A later "No such process"
+# (ESRCH) for that pid is exit. The same text before any success is not exit:
+# the pid can be assigned before it is signalable, and treating that gap as
+# finished makes `wait` block for the life of the child. "Operation not
+# permitted" (EPERM) is not exit: the process may still be alive.
+host_pid_was_seen_alive() {
+  local pid="$1"
+  [[ "${pid}" =~ ^[0-9]+$ ]] || return 1
+  case " ${HOST_PIDS_SEEN_ALIVE:-} " in
+    *" ${pid} "*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+host_mark_pid_seen_alive() {
+  local pid="$1"
+  [[ "${pid}" =~ ^[0-9]+$ ]] || return 1
+  host_pid_was_seen_alive "${pid}" && return 0
+  HOST_PIDS_SEEN_ALIVE="${HOST_PIDS_SEEN_ALIVE:-} ${pid}"
+}
+
+host_forget_pid_seen_alive() {
+  local pid="$1" kept="" item=""
+  [[ "${pid}" =~ ^[0-9]+$ ]] || return 0
+  for item in ${HOST_PIDS_SEEN_ALIVE:-}; do
+    if [[ "${item}" != "${pid}" ]]; then
+      kept="${kept} ${item}"
+    fi
+  done
+  HOST_PIDS_SEEN_ALIVE="${kept}"
+}
+
+host_pid_finished() {
+  local pid="$1" line="" dir="" errf="" err_line=""
+  # No PID is not finished. `wait` with an empty pid would wait for every child.
+  [[ -n "${pid}" ]] || return 1
+  if host_job_has_exited "${pid}"; then
+    host_forget_pid_seen_alive "${pid}"
+    return 0
+  fi
+  if [[ -n "${TMP_DIR:-}" && -d "${TMP_DIR}" ]]; then
+    dir="${TMP_DIR}"
+  elif [[ -n "${TMPDIR:-}" && -d "${TMPDIR}" ]]; then
+    dir="${TMPDIR}"
+  elif [[ -d /tmp ]]; then
+    dir="/tmp"
+  else
+    dir=""
+  fi
+  if [[ -z "${dir}" ]]; then
+    # No scratch file, so the error text cannot be read. A bare kill -0
+    # failure is not exit.
+    kill -0 "${pid}" 2>/dev/null || return 1
+    host_mark_pid_seen_alive "${pid}"
+  else
+    errf="${dir}/wt-host-kill0-$$-${pid}.err"
+    if kill -0 "${pid}" 2>"${errf}"; then
+      rm -f "${errf}" || true
+      host_mark_pid_seen_alive "${pid}"
+    else
+      err_line=""
+      IFS= read -r err_line < "${errf}" || true
+      rm -f "${errf}" || true
+      # "Operation not permitted" is not exit. Only "No such process" after
+      # seen-alive is. A pid that has not been seen alive is not finished.
+      if host_pid_was_seen_alive "${pid}" && [[ "${err_line}" == *"No such process"* ]]; then
+        host_forget_pid_seen_alive "${pid}"
+        return 0
+      fi
+      return 1
+    fi
+  fi
+  [[ -d "/proc/${pid}" ]] || return 1
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    if host_status_line_is_zombie "${line}"; then
+      host_forget_pid_seen_alive "${pid}"
+      return 0
+    fi
+    # Any other State, including an empty one, is still running.
+    [[ "${line}" == State:* ]] && return 1
+  done < "/proc/${pid}/status" || true
+  return 1
+}
+
+# Stop PID. Collect its status only when it is already finished, so a live
+# sleeper cannot hold the caller for the rest of its budget.
+host_reap_pid() {
+  local pid="$1" winpid=""
+  [[ -n "${pid}" ]] || return 0
+  if [[ -r "/proc/${pid}/winpid" ]]; then
+    read -r winpid < "/proc/${pid}/winpid" || winpid=""
+  fi
+  if [[ "${winpid}" =~ ^[0-9]+$ ]]; then
+    taskkill //F //T //PID "${winpid}" >/dev/null 2>&1 || true
+  fi
+  kill "${pid}" 2>/dev/null || true
+  # Collect only a finished child. `|| true` keeps the caller's errexit unchanged.
+  if host_pid_finished "${pid}"; then
+    wait "${pid}" || true
+  fi
+}
+
+# Wait until TARGET exits, or until SECONDS of CPython monotonic time elapse.
+# Returns 0 and sets HOST_BOUND_WAIT_STATUS when TARGET exits. Returns 1 when
+# the bound elapses and TARGET is still running. Does not kill TARGET.
+# GNU timeout is not used: its timer is CLOCK_REALTIME.
+# No long-lived timer child is left behind. A sleeper would keep the Git Bash
+# launcher alive after this shell is terminated, and wait -n can stay blocked
+# on that sleeper after the target has already gone.
+host_bound_wait() {
+  local target="$1" seconds="$2" py start now
+  HOST_BOUND_WAIT_STATUS=""
+  # Empty target is not collected. `wait` with an empty pid waits for all jobs.
+  [[ -n "${target}" ]] || return 1
+  # Observe before any command substitution. A foreground command can notify
+  # and drop Done/Exit before a later jobs -l reads it. An already-exited job
+  # is still visible here. A still-live job is marked seen-alive here, so a
+  # later ESRCH is exit rather than the startup gap.
+  if host_pid_finished "${target}"; then
+    local rc=0
+    wait "${target}" || rc=$?
+    HOST_BOUND_WAIT_STATUS="${rc}"
+    return 0
+  fi
+  py="$(resolve_host_python)" || return 2
+  start="$("${py}" -E -s -B -c 'import time; print("%.9f" % time.monotonic())')"
+  while true; do
+    if host_pid_finished "${target}"; then
+      # Do not toggle errexit. Callers such as the structural-failure tests
+      # disable it so a later `return 1` stays a return and does not exit.
+      local rc=0
+      wait "${target}" || rc=$?
+      HOST_BOUND_WAIT_STATUS="${rc}"
+      return 0
+    fi
+    now="$("${py}" -E -s -B -c 'import time; print("%.9f" % time.monotonic())')"
+    # argv is start, now, seconds. Exit 0 while now is still inside the bound.
+    if ! "${py}" -E -s -B -c 'import sys; raise SystemExit(0 if float(sys.argv[2]) < float(sys.argv[1]) + float(sys.argv[3]) else 1)' "${start}" "${now}" "${seconds}"; then
+      return 1
+    fi
+    sleep 0.2
+  done
+}
+
+# taskkill /T applies only to this Windows PID and processes it created.
+# It is a recovery attempt. It is not confirmation of an empty job.
+host_kill_owned_pid() {
+  local pid="$1" winpid=""
+  [[ -n "${pid}" ]] || return 0
+  if [[ -r "/proc/${pid}/winpid" ]]; then
+    read -r winpid < "/proc/${pid}/winpid" || winpid=""
+  fi
+  if [[ "${winpid}" =~ ^[0-9]+$ ]]; then
+    taskkill //F //T //PID "${winpid}" >/dev/null 2>&1 || true
+  fi
+  kill "${pid}" 2>/dev/null || true
+  host_bound_wait "${pid}" 3 || true
+}
+
+# Existing Host stop owner. The controller is this shell, not a new authority.
+# Confirmed only when the worker prints OWNED_TREE_STOPPED and exits 0.
+host_bounded_stop() {
+  local py pid
+  host_stop_bound_timer
+  [[ -n "${HOST_NATIVE_PARENT_PID:-}" && -n "${HOST_NATIVE_PARENT_CREATION:-}" \
+     && -n "${HOST_VALIDATOR_DIR:-}" && -n "${VALIDATOR_REQUEST_ID:-}" ]] || return 2
+  py="$(resolve_host_python)" || return 2
+  "${py}" -E -s -B "${SCRIPT_DIR}/host_validator_invocation.py" \
+    --bounded-stop --parent-pid "${HOST_NATIVE_PARENT_PID}" \
+    --parent-creation "${HOST_NATIVE_PARENT_CREATION}" \
+    --workspace "${HOST_VALIDATOR_DIR}" --request "${VALIDATOR_REQUEST_ID}" &
+  pid=$!
+  local stop_bound=24
+  if [[ "${HOST_MAIN_ACTIVE:-NO}" != "YES" && "${HOST_VALIDATOR_TEST_MODE:-NO}" == "YES" \
+        && "${HOST_STOP_BOUND_SECONDS:-}" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+    stop_bound="${HOST_STOP_BOUND_SECONDS}"
+  fi
+  if host_bound_wait "${pid}" "${stop_bound}"; then
+    if [[ "${HOST_BOUND_WAIT_STATUS}" -eq 0 ]]; then
+      return 0
+    fi
+    return 1
+  fi
+  host_kill_owned_pid "${pid}"
+  return 1
+}
+
+host_stop_bound_timer() {
+  if [[ -n "${HOST_BOUND_TIMER_PID:-}" ]]; then
+    host_reap_pid "${HOST_BOUND_TIMER_PID}"
+    HOST_BOUND_TIMER_PID=""
+  fi
+}
+
+sealed_host_failure() {
+  local ec="${1:-1}" sig="${2:-NONE}"
+  HOST_BOUND_OBSERVATION="no"
+  HOST_VALIDATOR_GATE_OK="no"
+  host_stop_bound_timer
+  if [[ -n "${HOST_ADAPTER_PID:-}" ]]; then
+    # No STOP file and no unbounded wait. The worker reaps only the named job
+    # after identity checks. The shell kills that worker if it does not return.
+    if ! host_bounded_stop; then
+      echo 'ERROR: cancellation/reap unconfirmed; no success; parent-loss guard remains active' >&2
+      host_kill_owned_pid "${HOST_ADAPTER_PID}"
+    else
+      host_bound_wait "${HOST_ADAPTER_PID}" 3 || host_kill_owned_pid "${HOST_ADAPTER_PID}"
+    fi
+    HOST_ADAPTER_PID=""
+  fi
+  # Even failure to write this external record must never permit success.
+  write_host_package_incomplete_marker "incomplete_terminal_evidence" "${sig}" "${CURRENT_STAGE}" || true
+  HOST_TERMINAL_HANDLED="YES"
+  [[ "${ec}" -ne 0 ]] || ec=1
+  exit "${ec}"
+}
+
 on_err() {
   local ec=$?
+  if [[ "${HOST_EVIDENCE_PHASE:-OPEN}" != "OPEN" ]]; then
+    trap - ERR INT TERM HUP EXIT
+    sealed_host_failure "${ec}" NONE
+  fi
   if [[ "${SPECIFIC_FAILURE_RECORDED}" -eq 1 || "${HOST_TERMINAL_HANDLED}" == "YES" ]]; then
     exit "${ec}"
   fi
@@ -3050,6 +3290,9 @@ on_host_signal() {
     HUP) sig_ec=129 ;;
   esac
   trap - ERR INT TERM HUP EXIT
+  if [[ "${HOST_EVIDENCE_PHASE:-OPEN}" != "OPEN" ]]; then
+    sealed_host_failure "${sig_ec}" "${sig}"
+  fi
   if [[ "${HOST_TERMINAL_HANDLED}" == "YES" || "${HOST_FINALIZING_IN_PROGRESS}" == "YES" ]]; then
     exit "${sig_ec}"
   fi
@@ -3079,6 +3322,10 @@ on_host_hup() { on_host_signal HUP; }
 
 on_host_exit() {
   local ec=$?
+  if [[ "${HOST_EVIDENCE_PHASE:-OPEN}" != "OPEN" && "${HOST_TERMINAL_HANDLED}" != "YES" ]]; then
+    trap - ERR INT TERM HUP EXIT
+    sealed_host_failure "${ec}" "${HOST_SIGNAL_NAME:-NONE}"
+  fi
   if [[ "${HOST_MAIN_ACTIVE}" != "YES" ]]; then
     return 0
   fi
@@ -3644,12 +3891,6 @@ allocate_atomic_evidence_dir
 # STEP 7: Evidence initialization — BEFORE any fallible host/container operation.
 # ---------------------------------------------------------------------------
 mark_stage "step7_evidence_initialization"
-init_mandatory_evidence() {
-  local f
-  for f in "${MANDATORY_EVIDENCE_FILES[@]}"; do
-    write_not_reached "${EVIDENCE_DIR}/${f}"
-  done
-}
 init_mandatory_evidence
 
 # Host preliminary DEVIATIONS.txt writer (RC6-R5 sourced helper). Emits the
@@ -3701,24 +3942,9 @@ append_host_run_metadata_entry "work_root_deletion_targets" \
   "$(work_root_managed_targets | tr '\n' ';' | sed 's/;$//')"
 
 # ---------------------------------------------------------------------------
-# STEP 9: DOCKER_EXIT_CODE.txt authoritative writer (declared here; used both
-# pre- and post-Docker so a single implementation is shared everywhere).
+# STEP 9: host-owned DOCKER_EXIT_CODE.txt is written later by the existing
+# top-level write_host_docker_exit_code. No second writer.
 # ---------------------------------------------------------------------------
-write_docker_exit_code_authoritative() {
-  {
-    echo "evidence_schema_version=1"
-    echo "docker_started_utc=${DOCKER_STARTED_UTC:-NOT_STARTED}"
-    echo "docker_finished_utc=${DOCKER_FINISHED_UTC:-NOT_STARTED}"
-    echo "docker_exit_code=${DOCKER_EXIT:-NOT_STARTED}"
-    echo "container_platform=linux/amd64"
-    echo "network_mode=bridge"
-    echo "product_executed=NO"
-    echo "ldd_used=NO"
-    echo "outcome=${OUTCOME}"
-    echo "failure_stage=${FAILURE_STAGE}"
-    echo "outcome_source=container_BUILD_EXIT_CODE.txt_authoritative"
-  } | write_evidence_file_atomic "${EVIDENCE_DIR}/DOCKER_EXIT_CODE.txt"
-}
 
 # ---------------------------------------------------------------------------
 # STEP 10: Host-side ENVIRONMENT fact collection (RC3B-012, RC3B-013, RC4B-004).
@@ -4269,43 +4495,11 @@ DOCKER_FINISHED_EPOCH="$(date +%s)"
 # Missing/invalid results fail closed via finalize_post_docker_host_failure
 # without fabricating or overwriting BUILD_EXIT_CODE.txt.
 # ---------------------------------------------------------------------------
-# Rewrites BUILD_TIMING.txt, preserving the container's authoritative
-# outcome/failure_stage/cargo_* fields and patching in the host-known Docker
-# wall-clock (the container itself cannot know Docker's own start/finish
-# time, and records NOT_APPLICABLE placeholders for those specific fields).
-# Full rewrite (not append) avoids ever producing a duplicate key.
-patch_build_timing_docker_wallclock() {
-  local build_timing_file="${EVIDENCE_DIR}/BUILD_TIMING.txt"
-  local cargo_started_utc cargo_finished_utc cargo_elapsed_seconds cargo_started cargo_exit_code
-  local docker_elapsed="NOT_APPLICABLE"
-
-  cargo_started_utc="$(read_first_kv "${build_timing_file}" "cargo_started_utc" "NOT_APPLICABLE")"
-  cargo_finished_utc="$(read_first_kv "${build_timing_file}" "cargo_finished_utc" "NOT_APPLICABLE")"
-  cargo_elapsed_seconds="$(read_first_kv "${build_timing_file}" "cargo_elapsed_seconds" "NOT_APPLICABLE")"
-  cargo_started="$(read_first_kv "${build_timing_file}" "cargo_started" "${CARGO_STARTED}")"
-  cargo_exit_code="$(read_first_kv "${build_timing_file}" "cargo_exit_code" "NOT_APPLICABLE")"
-
-  if [[ -n "${DOCKER_STARTED_EPOCH}" && -n "${DOCKER_FINISHED_EPOCH}" ]]; then
-    docker_elapsed=$(( DOCKER_FINISHED_EPOCH - DOCKER_STARTED_EPOCH ))
-  fi
-
-  {
-    echo "evidence_schema_version=1"
-    echo "status=RECORDED"
-    echo "outcome=${OUTCOME}"
-    echo "docker_started_utc=${DOCKER_STARTED_UTC}"
-    echo "docker_finished_utc=${DOCKER_FINISHED_UTC}"
-    echo "docker_elapsed_seconds=${docker_elapsed}"
-    echo "cargo_started_utc=${cargo_started_utc}"
-    echo "cargo_finished_utc=${cargo_finished_utc}"
-    echo "cargo_elapsed_seconds=${cargo_elapsed_seconds}"
-    echo "cargo_started=${cargo_started}"
-    echo "cargo_exit_code=${cargo_exit_code}"
-    echo "docker_exit_code=${DOCKER_EXIT}"
-    echo "failure_stage=${FAILURE_STAGE}"
-  } | write_evidence_file_atomic "${build_timing_file}"
-}
-
+# Host-observed docker start and finish are written to host-owned
+# DOCKER_EXIT_CODE.txt by write_host_docker_exit_code. Container-owned
+# BUILD_TIMING.txt is not rewritten. Statement equality uses this host file's
+# docker_started_utc and docker_finished_utc. docker_elapsed_seconds stays
+# the container value.
 mark_stage "step18_container_outcome_parsing"
 
 # Docker launch failure (exit 125): no trustworthy container result.
@@ -4333,8 +4527,7 @@ else
   OUTCOME="${PARSED_CONTAINER_OUTCOME}"
   FAILURE_STAGE="${PARSED_FAILURE_STAGE:-NOT_RECORDED}"
   CARGO_STARTED="${PARSED_CARGO_STARTED}"
-  write_docker_exit_code_authoritative
-  patch_build_timing_docker_wallclock
+  write_host_docker_exit_code
   # Host ingestion record for valid tuples; always preliminary_success_eligible=NO.
   HOST_INFRASTRUCTURE_STATUS="OK"
   HOST_SOURCE_INTEGRITY_STATUS="OK"
@@ -4504,6 +4697,7 @@ append_host_run_metadata_entry "preliminary_manifest_generated" \
   "manifest_generation=preliminary;recorded_before_manifest_bytes=yes;final_outcome=${OUTCOME};final_failure_stage=${FAILURE_STAGE};final_verdict_ceiling=${VERDICT_CEILING};final_post_build_integrity_ok=${POST_BUILD_INTEGRITY_OK};final_full_integrity_gate_all_four_yes=${FULL_INTEGRITY_GATE_ALL_FOUR_YES}"
 append_host_run_metadata_entry "final_binding_written" \
   "final_binding=${FINAL_BINDING_FILE_NAME};tag_object_id=${WF_TAG_OBJECT_ID};recorded_before_manifest_bytes=yes;write_follows_manifest=yes"
+HOST_EVIDENCE_PHASE="SEALING"
 {
   # Prefer the committed Python inventory helper for recursive fail-closed
   # enumeration, RC6-R4 empty-directory rejection, typed nested-class
@@ -4520,6 +4714,7 @@ append_host_run_metadata_entry "final_binding_written" \
 }
 # RC6-R3: final binding after successful preliminary manifest (not on R2 incomplete paths).
 # FINAL_BINDING is excluded from the manifest; HOST_RUN_METADATA must not be appended after this.
+HOST_EVIDENCE_PHASE="MANIFEST_READY"
 if ! write_weaver_forge_final_binding; then
   abort 11 "WEAVER_FORGE_FINAL_BINDING.txt write failed after preliminary manifest"
 fi
@@ -4529,13 +4724,17 @@ fi
 # Captures stdout/stderr + VALIDATOR_RESULT outside EVIDENCE_DIR. Does not
 # modify evidence after invocation. Not invoked from failure finalizers.
 # ---------------------------------------------------------------------------
+HOST_EVIDENCE_PHASE="SEALED"
 mark_stage "step21b_host_preliminary_validator"
+HOST_EVIDENCE_PHASE="VALIDATING"
 PRELIMINARY_SUCCESS_ELIGIBLE="NO"
 invoke_host_preliminary_validator || true
+HOST_EVIDENCE_PHASE="CONSUMED"
 # Always reaffirm eligibility remains NO regardless of structural PASS.
 PRELIMINARY_SUCCESS_ELIGIBLE="NO"
 if ! evaluate_host_automated_structural_gate; then
   HOST_VALIDATOR_GATE_OK="no"
+  write_host_package_incomplete_marker "incomplete_terminal_evidence" NONE "${CURRENT_STAGE}" || true
   # Refresh host-owned result with the gate failure reason when a record exists.
   if [[ -n "${VALIDATOR_RESULT_PATH:-}" ]]; then
     write_host_validator_result_record || true

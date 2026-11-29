@@ -389,5 +389,77 @@ class StrictConsumerTests(unittest.TestCase):
         self.assertEqual(imports, {"dataclasses", "json", "pathlib", "re"})
 
 
+def _full_wire(obj, begin=b"WEAVER_FORGE_VALIDATOR_RESULT_BEGIN full-v1\n",
+               end=b"\nWEAVER_FORGE_VALIDATOR_RESULT_END full-v1\n"):
+    payload = json.dumps(obj, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+    return b"ordinary diagnostics\n" + begin + payload + end
+
+
+def _full_object(**updates):
+    obj = _object()
+    obj["validator_status"] = "PASS"
+    obj.update(updates)
+    return obj
+
+
+class FullConsumerTests(unittest.TestCase):
+    def reject(self, raw, code=None, *, fmt="framed-json-full-v1", exit_code=0):
+        with self.assertRaises(consumer.ConsumerRejected) as caught:
+            consumer.consume_stdout(fmt, raw, _context(), exit_code)
+        if code is not None:
+            self.assertEqual(caught.exception.code, code)
+
+    def test_full_01_dispatch_and_mutual_rejection(self):
+        v1 = _frame()
+        full = _full_wire(_full_object())
+        got = consumer.consume_stdout("framed-json-v1", v1, _context(), 0)
+        self.assertIsInstance(got, consumer.StructuralObservation)
+        self.assertFalse(hasattr(got, "validator_status"))
+        full_got = consumer.consume_stdout("framed-json-full-v1", full, _context(), 0)
+        self.assertIsInstance(full_got, consumer.FullObservation)
+        self.assertEqual(full_got.validator_status, "PASS")
+        self.assertEqual(full_got.structural_status, "PASS")
+        self.assertEqual(full_got.computed_ceiling, "PASS")
+        self.reject(full, "frame_boundary", fmt="framed-json-v1")
+        self.reject(v1, "frame_boundary")
+        self.reject(b"STRUCTURAL VALIDATION: PASS\n", "frame_boundary")
+        self.reject(_full_wire(_full_object(), begin=b"WEAVER_FORGE_VALIDATOR_RESULT_BEGIN full-v2\n"), "frame_boundary")
+        for name in ("framed-json-v2", "framed-json-full-v2", "framed-json-full", "", None):
+            self.reject(full, "result_format", fmt=name)
+
+    def test_full_02_status_matches_capped_ceiling_not_exit(self):
+        capped = _full_object(computed_ceiling="INDETERMINATE", validator_status="FAILED")
+        got = consumer.consume_stdout_full_v1(_full_wire(capped), _context(), 0)
+        self.assertEqual((got.structural_status, got.computed_ceiling, got.validator_status),
+                         ("PASS", "INDETERMINATE", "FAILED"))
+        structural_fail = _full_object(structural_status="FAIL", error_count=1,
+                                       computed_ceiling="PASS", validator_status="FAILED")
+        got = consumer.consume_stdout_full_v1(_full_wire(structural_fail), _context(), 1)
+        self.assertEqual(got.validator_status, "FAILED")
+        self.reject(_full_wire(capped), "exit_consistency", exit_code=1)
+        self.reject(_full_wire(_full_object(validator_status="FAILED")), "validator_status")
+        self.reject(_full_wire(_full_object(computed_ceiling="PARTIAL", validator_status="PASS")), "validator_status")
+        self.reject(_full_wire(_full_object(computed_ceiling="FAIL", validator_status="PASS")), "validator_status")
+        self.reject(_full_wire(_full_object(validator_status="INDETERMINATE")), "validator_status")
+        self.reject(_full_wire(_full_object(validator_status="null")), "validator_status")
+        self.reject(_full_wire(_full_object(validator_status=True)), "validator_status")
+
+    def test_full_03_not_computed_is_null_not_an_inferred_word(self):
+        early = _full_object(structural_status="FAIL", error_count=1, ceiling_state="NOT_COMPUTED",
+                             computed_ceiling=None, validator_status=None)
+        got = consumer.consume_stdout_full_v1(_full_wire(early), _context(), 1)
+        self.assertIsNone(got.validator_status)
+        self.assertIsNone(got.computed_ceiling)
+        self.assertNotIn(b"INDETERMINATE", _full_wire(early).splitlines()[-2])
+        self.reject(_full_wire(_full_object(ceiling_state="NOT_COMPUTED", computed_ceiling=None,
+                                            validator_status="FAILED", structural_status="FAIL",
+                                            error_count=1)), "validator_status", exit_code=1)
+        self.reject(_full_wire(_full_object(computed_ceiling="INDETERMINATE", validator_status=None)),
+                    "validator_status")
+        missing = dict(early)
+        del missing["validator_status"]
+        self.reject(_full_wire(missing), "result_fields", exit_code=1)
+
+
 if __name__ == "__main__":
     unittest.main()

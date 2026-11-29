@@ -995,7 +995,21 @@ class Phase3GIntegrationTests(unittest.TestCase):
     # Pre-Docker no-validator + full-main fail-closed smoke
     # ------------------------------------------------------------------
     def test_10_pre_docker_no_validator_and_full_main_fail_closed(self) -> None:
-        # Sourced pre-Docker finalizer: no validator artifacts.
+        # D0 7.5: this sourced finalizer does not run init_mandatory_evidence,
+        # so the ten container-owned files stay absent. Host failure is the
+        # external marker, host-owned records, and abort exit 3.
+        container_owned = (
+            "BOOTSTRAP.txt",
+            "CLEAN_TARGET_PROOF.txt",
+            "BUILD_COMMAND.txt",
+            "BUILD_ENVIRONMENT.txt",
+            "BUILD_STDOUT.txt",
+            "BUILD_STDERR.txt",
+            "BUILD_EXIT_CODE.txt",
+            "BUILD_TIMING.txt",
+            "ARTIFACT_IDENTITY.txt",
+            "STATIC_ARTIFACT_INSPECTION.txt",
+        )
         host = (
             self._host_ok_prelude()
             + textwrap.dedent(
@@ -1012,27 +1026,57 @@ class Phase3GIntegrationTests(unittest.TestCase):
             )
         )
         cp = run_bash(["-c", host], env=self.ws.bash_env(), cwd=SCRIPTS_DIR)
-        # abort() terminates the shell; accept nonzero and assert no validator result.
-        self.assertNotEqual(cp.returncode, 0)
+        self.assertEqual(cp.returncode, 3, cp.stderr + cp.stdout)
         self.assertFalse(
             (self.ws.workspace / "host-validator" / "VALIDATOR_RESULT.txt").exists()
         )
         self.assertFalse((self.ws.evidence / "VALIDATOR_RESULT.txt").exists())
-        self.assertEqual(
-            _kv(self.ws.evidence / "BUILD_EXIT_CODE.txt", "outcome"),
-            "INFRASTRUCTURE_FAILURE",
+        for name in container_owned:
+            self.assertFalse((self.ws.evidence / name).exists(), name)
+        docker_exit = self.ws.evidence / "DOCKER_EXIT_CODE.txt"
+        self.assertEqual(_kv(docker_exit, "docker_exit_code"), "NOT_STARTED")
+        self.assertEqual(_kv(docker_exit, "outcome"), "INFRASTRUCTURE_FAILURE")
+        post_build = self.ws.evidence / "POST_BUILD_INTEGRITY.txt"
+        self.assertEqual(_kv(post_build, "status"), "FAILED")
+        self.assertEqual(_kv(post_build, "outcome"), "INFRASTRUCTURE_FAILURE")
+        marker = (
+            self.ws.work_root
+            / "tmp"
+            / "host-incomplete"
+            / "run-2026-07-22-001"
+            / "PACKAGE_INCOMPLETE.txt"
+        )
+        self.assertTrue(marker.is_file(), marker)
+        self.assertEqual(_kv(marker, "record_owner"), "host")
+        self.assertEqual(_kv(marker, "reason"), "incomplete_terminal_evidence")
+        self.assertEqual(_kv(marker, "failure_stage"), "phase3g_pre_docker")
+        self.assertEqual(_kv(marker, "rerun_required"), "yes")
+        self.assertEqual(_kv(marker, "authoritative_outcome_available"), "no")
+        self.assertNotIn("outcome=", marker.read_text(encoding="utf-8"))
+        evidence_resolved = self.ws.evidence.resolve()
+        marker_resolved = marker.resolve()
+        self.assertFalse(
+            marker_resolved == evidence_resolved
+            or evidence_resolved in marker_resolved.parents
         )
 
-        # Limited full-main fail-closed smoke (real main, shims, no Docker).
+        # Real main. Init does not create the ten container-owned files.
+        # A Windows checkout path-length failure is an environment trigger
+        # at step 11, not a missing-tag identity stop and not a container-record forge.
         self.ws.cleanup()
         self.ws = DisposableWorkspace.create()
         self.runner = IntegratedLifecycleRunner(self.ws)
         (self.ws.workspace / "host-validator").mkdir(exist_ok=True)
-        # Ensure work root exists for main.
         self.ws.work_root.mkdir(exist_ok=True)
         exec_result = run_full_main_fail_closed_smoke(self.ws)
-        self.assertNotEqual(exec_result.process.returncode, 0, exec_result.process.stderr)
-        # Docker shim must not have been invoked for pull/run (pre-docker failure).
+        proc = exec_result.process
+        combined = proc.stderr + proc.stdout
+        self.assertNotEqual(proc.returncode, 0, combined)
+        environment_checkout = "Filename too long" in combined
+        if environment_checkout:
+            self.assertIn("step11_weaver_forge_package_clone", combined)
+            self.assertIn("Unexpected failure before Docker started", combined)
+            self.assertEqual(proc.returncode, 128, combined)
         docker_log = self.ws.workspace / "docker_shim.log"
         if docker_log.is_file():
             text = docker_log.read_text(encoding="utf-8")
@@ -1041,6 +1085,123 @@ class Phase3GIntegrationTests(unittest.TestCase):
         self.assertFalse(
             (self.ws.workspace / "host-validator" / "VALIDATOR_RESULT.txt").exists()
         )
+        allocated = sorted(
+            path
+            for path in (self.ws.work_root / "evidence").iterdir()
+            if path.is_dir()
+        )
+        self.assertEqual(len(allocated), 1, [path.name for path in allocated])
+        evidence = allocated[0]
+        self.assertFalse((evidence / "VALIDATOR_RESULT.txt").exists())
+        for name in container_owned:
+            self.assertFalse((evidence / name).exists(), name)
+        self.assertTrue((evidence / "ENVIRONMENT.txt").is_file())
+        self.assertEqual(
+            _kv(evidence / "DOCKER_EXIT_CODE.txt", "docker_exit_code"),
+            "NOT_STARTED",
+        )
+        self.assertEqual(
+            _kv(evidence / "POST_BUILD_INTEGRITY.txt", "outcome"),
+            "INFRASTRUCTURE_FAILURE",
+        )
+        markers = sorted(
+            (self.ws.work_root / "tmp" / "host-incomplete").glob(
+                "*/PACKAGE_INCOMPLETE.txt"
+            )
+        )
+        self.assertEqual(len(markers), 1, [str(path) for path in markers])
+        smoke_marker = markers[0]
+        self.assertEqual(_kv(smoke_marker, "record_owner"), "host")
+        self.assertEqual(_kv(smoke_marker, "reason"), "incomplete_terminal_evidence")
+        self.assertEqual(_kv(smoke_marker, "rerun_required"), "yes")
+        self.assertEqual(_kv(smoke_marker, "authoritative_outcome_available"), "no")
+        if environment_checkout:
+            self.assertEqual(
+                _kv(smoke_marker, "failure_stage"),
+                "unexpected_step11_weaver_forge_package_clone",
+            )
+        smoke_resolved = smoke_marker.resolve()
+        evidence_root = evidence.resolve()
+        self.assertFalse(
+            smoke_resolved == evidence_root or evidence_root in smoke_resolved.parents
+        )
+        validator_hits = []
+        for base in (
+            self.ws.workspace / "host-validator",
+            self.ws.work_root / "tmp" / "host-validator",
+            evidence,
+        ):
+            if base.is_dir():
+                validator_hits.extend(base.rglob("VALIDATOR_RESULT.txt"))
+        self.assertEqual(validator_hits, [])
+
+    def test_12_init_skips_container_files_and_keeps_container_timing(self) -> None:
+        container_owned = (
+            "BOOTSTRAP.txt",
+            "CLEAN_TARGET_PROOF.txt",
+            "BUILD_COMMAND.txt",
+            "BUILD_ENVIRONMENT.txt",
+            "BUILD_STDOUT.txt",
+            "BUILD_STDERR.txt",
+            "BUILD_EXIT_CODE.txt",
+            "BUILD_TIMING.txt",
+            "ARTIFACT_IDENTITY.txt",
+            "STATIC_ARTIFACT_INSPECTION.txt",
+        )
+        host_owned = (
+            "WEAVER_FORGE_PACKAGE_IDENTITY.txt",
+            "ENVIRONMENT.txt",
+            "SOURCE_ACQUISITION.txt",
+            "SOURCE_IDENTITY.txt",
+            "IMAGE_IDENTITY.txt",
+            "CONTAINER_STDOUT.txt",
+            "CONTAINER_STDERR.txt",
+            "POST_BUILD_INTEGRITY.txt",
+        )
+        body = (
+            self._host_ok_prelude()
+            + textwrap.dedent(
+                """\
+                mkdir -p "$EVIDENCE_DIR"
+                init_mandatory_evidence
+                if declare -F patch_build_timing_docker_wallclock >/dev/null; then
+                  printf 'PATCH=present\\n'
+                else
+                  printf 'PATCH=absent\\n'
+                fi
+                cat > "$EVIDENCE_DIR/BUILD_TIMING.txt" <<'EOF'
+                evidence_schema_version=1
+                status=OK
+                outcome=CARGO_SUCCEEDED_ARTIFACT_PRESENT
+                docker_started_utc=NOT_APPLICABLE
+                docker_finished_utc=NOT_APPLICABLE
+                docker_elapsed_seconds=NOT_APPLICABLE
+                marker=CONTAINER-TIMING-UNTOUCHED
+                EOF
+                write_host_docker_exit_code
+                printf 'DOCKER_UTC=%s\\n' "$(read_kv_strict "$EVIDENCE_DIR/DOCKER_EXIT_CODE.txt" docker_started_utc)"
+                """
+            )
+        )
+        cp = run_bash(["-c", body], env=self.ws.bash_env(), cwd=SCRIPTS_DIR)
+        self.assertEqual(cp.returncode, 0, cp.stderr + cp.stdout)
+        self.assertIn("PATCH=absent", cp.stdout)
+        for name in container_owned:
+            if name == "BUILD_TIMING.txt":
+                continue
+            self.assertFalse((self.ws.evidence / name).exists(), name)
+        for name in host_owned:
+            path = self.ws.evidence / name
+            self.assertTrue(path.is_file(), name)
+            self.assertEqual(_kv(path, "status"), "NOT_REACHED", name)
+        timing = (self.ws.evidence / "BUILD_TIMING.txt").read_text(encoding="utf-8")
+        self.assertIn("marker=CONTAINER-TIMING-UNTOUCHED", timing)
+        self.assertIn("docker_started_utc=NOT_APPLICABLE", timing)
+        self.assertNotIn("2026-01-01T00:00:00Z", timing)
+        self.assertIn("DOCKER_UTC=2026-01-01T00:00:00Z", cp.stdout)
+        docker_exit = self.ws.evidence / "DOCKER_EXIT_CODE.txt"
+        self.assertEqual(_kv(docker_exit, "docker_started_utc"), "2026-01-01T00:00:00Z")
+        self.assertEqual(_kv(docker_exit, "docker_finished_utc"), "2026-01-01T00:01:00Z")
 
     # ------------------------------------------------------------------
     # Limited full-main success-capable note: sourced path is primary.

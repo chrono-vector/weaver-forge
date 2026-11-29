@@ -78,6 +78,7 @@ REQUIRED_TUPLE_FIELDS = (
 VIOLATION_VALIDATOR_INFERENCE = "VALIDATOR_DETERMINE_OUTCOME_INFERENCE"
 VIOLATION_HOST_OVERWRITE = "HOST_OVERWRITES_CONTAINER_BUILD_EXIT_CODE"
 UNRESOLVED = "UNRESOLVED_IMPLEMENTATION_VIOLATION"
+RESOLVED_CURRENT_SOURCE = "RESOLVED_CURRENT_SOURCE"
 
 
 def _load_contract() -> dict:
@@ -316,10 +317,9 @@ class Phase3BOutcomeContractTests(unittest.TestCase):
         self.assertIn("OUTCOME_VALUES", self.validator)
 
     # 23 — Phase 3B discovered validator inference; Phase 3F-A removes it from
-    # current source. Historical contract/note baseline remains UNRESOLVED /
-    # not ACCEPTABLE (AUTHORITATIVE_OUTCOME_CONTRACT.json and Phase 3B note
-    # are unchanged historical records). Supersede only the stale expectation
-    # that inference must still exist in current validator source.
+    # current source. The contract status records that absence. The Phase 3B
+    # note stays a historical record and still says UNRESOLVED. The prohibition
+    # remains; acceptable stays false.
     def test_23_validator_inference_detected_and_recorded_as_unresolved_violation(self) -> None:
         self.assertIn("def determine_outcome", self.validator)
         # Phase 3F-A: current source must contain no inference fallback.
@@ -337,8 +337,16 @@ class Phase3BOutcomeContractTests(unittest.TestCase):
         self.assertIn("explicit", self.validator.lower())
         # Historical Phase 3B contract/note still record the discovered violation.
         violation = _violation_by_id(self.contract, VIOLATION_VALIDATOR_INFERENCE)
-        self.assertEqual(violation["status"], UNRESOLVED)
+        self.assertEqual(violation["status"], RESOLVED_CURRENT_SOURCE)
         self.assertIs(violation["acceptable"], False)
+        self.assertEqual(
+            self.contract["inference_rules"]["known_current_violation"]["status"],
+            RESOLVED_CURRENT_SOURCE,
+        )
+        self.assertIs(
+            self.contract["inference_rules"]["validator_may_infer_container_outcome"],
+            False,
+        )
         self.assertIn(VIOLATION_VALIDATOR_INFERENCE, self.note)
         self.assertIn(UNRESOLVED, self.note)
         self.assertIn("determine_outcome", self.note)
@@ -354,8 +362,9 @@ class Phase3BOutcomeContractTests(unittest.TestCase):
             ),
         )
 
-    # 24 — host overwrite must be absent from post-Docker source-integrity path;
-    # contract/note may still list the historical id as unresolved (not CLOSED).
+    # 24 — host overwrite must be absent from post-Docker source-integrity path.
+    # The contract status records that absence. The Phase 3B note stays
+    # historical and still says UNRESOLVED. The prohibition remains.
     def test_24_host_overwrite_detected_and_recorded_as_unresolved_violation(self) -> None:
         self.assertIn("enforce_post_docker_source_integrity_boundary", self.host)
         # Phase 3D no-fabrication correction: fixing the overwrite is required.
@@ -377,8 +386,16 @@ class Phase3BOutcomeContractTests(unittest.TestCase):
         # Historical contract visibility: id remains listed, not ACCEPTABLE/CLOSED.
         # Implementation fix is not treated as a failure.
         violation = _violation_by_id(self.contract, VIOLATION_HOST_OVERWRITE)
-        self.assertEqual(violation["status"], UNRESOLVED)
+        self.assertEqual(violation["status"], RESOLVED_CURRENT_SOURCE)
         self.assertIs(violation["acceptable"], False)
+        self.assertEqual(
+            self.contract["overwrite_rules"]["known_current_violation"]["status"],
+            RESOLVED_CURRENT_SOURCE,
+        )
+        self.assertIs(
+            self.contract["overwrite_rules"]["host_may_replace_valid_container_outcome"],
+            False,
+        )
         self.assertIn(VIOLATION_HOST_OVERWRITE, self.note)
         self.assertIn(UNRESOLVED, self.note)
         self.assertIn("enforce_post_docker_source_integrity_boundary", self.note)
