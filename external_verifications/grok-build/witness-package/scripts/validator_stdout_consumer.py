@@ -20,10 +20,13 @@ from pathlib import PurePosixPath, PureWindowsPath
 import re
 
 __all__ = ["ExpectedBinding", "ExpectedContext", "StructuralObservation",
-           "ConsumerRejected", "consume_stdout_v1"]
+           "FullObservation", "ConsumerRejected", "consume_stdout_v1",
+           "consume_stdout_full_v1", "consume_stdout"]
 
 _BEGIN = "WEAVER_FORGE_VALIDATOR_RESULT_BEGIN v1"
 _END = "WEAVER_FORGE_VALIDATOR_RESULT_END v1"
+_FULL_BEGIN = "WEAVER_FORGE_VALIDATOR_RESULT_BEGIN full-v1"
+_FULL_END = "WEAVER_FORGE_VALIDATOR_RESULT_END full-v1"
 _RESERVED = "WEAVER_FORGE_VALIDATOR_RESULT_"
 _MAX_STDOUT = 1024 * 1024
 _MAX_JSON = 64 * 1024
@@ -33,6 +36,7 @@ _BINDING_KEYS = frozenset(("evidence_dir", "run_id", "manifest_sha256",
 _KEYS = frozenset(("format_version", "result_scope", "mode", "request_id",
                    "binding_status", "binding", "structural_status", "error_count",
                    "ceiling_state", "computed_ceiling"))
+_FULL_KEYS = _KEYS | frozenset(("validator_status",))
 _HASH_KEYS = ("manifest_sha256", "final_binding_sha256", "validator_script_sha256",
               "schema_register_sha256")
 _MODES = ("host-preliminary", "final-submission")
@@ -79,6 +83,23 @@ class StructuralObservation:
     error_count: int
     ceiling_state: str
     computed_ceiling: str | None
+
+
+@dataclass(frozen=True)
+class FullObservation:
+    """Full frame. Structural fields keep T1 meaning. validator_status is separate."""
+
+    format_version: int
+    result_scope: str
+    mode: str
+    request_id: str
+    binding_status: str
+    binding: ExpectedBinding
+    structural_status: str
+    error_count: int
+    ceiling_state: str
+    computed_ceiling: str | None
+    validator_status: str | None
 
 
 def _reject(code):
@@ -136,7 +157,7 @@ def _validate_expected(expected):
     return values
 
 
-def _frame_payload(raw):
+def _frame_payload(raw, begin=_BEGIN, end=_END):
     if type(raw) is not bytes:
         _reject("stdout_type")
     if len(raw) > _MAX_STDOUT:
@@ -151,7 +172,7 @@ def _frame_payload(raw):
     lines = [line[:-1] if line.endswith("\r") else line for line in lines]
     if any("\r" in line for line in lines):
         _reject("frame_boundary")
-    if len(lines) < 3 or lines[-3] != _BEGIN or lines[-1] != _END:
+    if len(lines) < 3 or lines[-3] != begin or lines[-1] != end:
         _reject("frame_boundary")
     if any(_RESERVED in line for line in lines[:-3]):
         _reject("frame_ambiguous")
@@ -181,7 +202,7 @@ def _nonfinite(_token):
     _reject("json_nonfinite")
 
 
-def _json_object(payload):
+def _json_object(payload, keys=_KEYS):
     try:
         obj = json.loads(payload, object_pairs_hook=_unique_object,
                          parse_int=_integer, parse_constant=_nonfinite)
@@ -189,7 +210,7 @@ def _json_object(payload):
         raise
     except (ValueError, RecursionError):
         _reject("json_syntax")
-    if type(obj) is not dict or obj.keys() != _KEYS:
+    if type(obj) is not dict or obj.keys() != keys:
         _reject("result_fields")
     return obj
 
@@ -256,3 +277,68 @@ def consume_stdout_v1(raw_stdout: bytes, expected: ExpectedContext,
         binding_status=obj["binding_status"], binding=ExpectedBinding(**obj["binding"]),
         structural_status=obj["structural_status"], error_count=obj["error_count"],
         ceiling_state=obj["ceiling_state"], computed_ceiling=obj["computed_ceiling"])
+
+
+def _validate_validator_status(obj):
+    """Owner is the Validator. null only when the ceiling was not computed."""
+    status = obj["validator_status"]
+    state = obj["ceiling_state"]
+    success = (obj["structural_status"] == "PASS" and obj["error_count"] == 0
+               and obj["computed_ceiling"] == "PASS")
+    if status is None:
+        if state != "NOT_COMPUTED":
+            _reject("validator_status")
+        return
+    if type(status) is not str or status not in ("PASS", "FAILED"):
+        _reject("validator_status")
+    if state != "COMPUTED":
+        _reject("validator_status")
+    if status == "PASS" and not success:
+        _reject("validator_status")
+    if status == "FAILED" and success:
+        _reject("validator_status")
+
+
+def consume_stdout_full_v1(raw_stdout: bytes, expected: ExpectedContext,
+                           process_exit: int) -> FullObservation:
+    """Return a bound full observation or raise ConsumerRejected.
+
+    v1 frames, unknown frame tokens, and text without this frame are rejected.
+    There is no fallback into consume_stdout_v1. Exit stays tied to error_count.
+    """
+    expected_binding = _validate_expected(expected)
+    if type(process_exit) is not int or process_exit not in (0, 1):
+        _reject("process_exit")
+    obj = _json_object(_frame_payload(raw_stdout, _FULL_BEGIN, _FULL_END), _FULL_KEYS)
+    _validate_result(obj, process_exit)
+    _validate_validator_status(obj)
+    if obj["request_id"] != expected.request_id:
+        _reject("request_mismatch")
+    if obj["mode"] != expected.mode:
+        _reject("mode_mismatch")
+    if obj["binding"] != expected_binding:
+        _reject("binding_mismatch")
+    return FullObservation(
+        format_version=obj["format_version"], result_scope=obj["result_scope"],
+        mode=obj["mode"], request_id=obj["request_id"],
+        binding_status=obj["binding_status"], binding=ExpectedBinding(**obj["binding"]),
+        structural_status=obj["structural_status"], error_count=obj["error_count"],
+        ceiling_state=obj["ceiling_state"], computed_ceiling=obj["computed_ceiling"],
+        validator_status=obj["validator_status"])
+
+
+_RESULT_CONSUMERS = {
+    "framed-json-v1": consume_stdout_v1,
+    "framed-json-full-v1": consume_stdout_full_v1,
+}
+
+
+def consume_stdout(format_name: str, raw_stdout: bytes, expected: ExpectedContext,
+                   process_exit: int):
+    """One fixed row per known frame. Unknown names are rejected."""
+    if type(format_name) is not str:
+        _reject("result_format")
+    chosen = _RESULT_CONSUMERS.get(format_name)
+    if chosen is None:
+        _reject("result_format")
+    return chosen(raw_stdout, expected, process_exit)

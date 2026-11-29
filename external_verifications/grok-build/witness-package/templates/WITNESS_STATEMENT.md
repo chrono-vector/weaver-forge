@@ -8,8 +8,9 @@ critical equality bindings to the authoritative R3–R5 tuple. Values are copied
 from authoritative package records only — never generated, repaired, inferred,
 substituted, or overridden here.
 
-Timing (RC4B-033/034): execution_* fields copy BUILD_TIMING.txt
+Timing (RC4B-033/034): execution_* fields copy host-owned DOCKER_EXIT_CODE.txt
 `docker_started_utc` / `docker_finished_utc` exactly (UTC `Z` grammar).
+`docker_elapsed_seconds` stays on container-owned BUILD_TIMING.txt.
 
 Independence attestations must all be `yes`. product_executed and ldd_used
 must be exactly `NO`, and upstream_product_commands_not_run must be `yes`.
@@ -31,9 +32,9 @@ redactions_index_sha256=<sha256 of REDACTIONS_INDEX.txt>
 redaction_state=NONE
 final_machine_ceiling=<validator-authoritative ceiling>
 execution_date_utc=<YYYY-MM-DD from docker_started_utc>
-execution_started_utc=<from BUILD_TIMING.txt docker_started_utc>
-execution_finished_utc=<from BUILD_TIMING.txt docker_finished_utc>
-execution_timing_source_file=BUILD_TIMING.txt
+execution_started_utc=<from DOCKER_EXIT_CODE.txt docker_started_utc>
+execution_finished_utc=<from DOCKER_EXIT_CODE.txt docker_finished_utc>
+execution_timing_source_file=DOCKER_EXIT_CODE.txt
 execution_timing_source_start_field=docker_started_utc
 execution_timing_source_end_field=docker_finished_utc
 witness_identity_or_handle=<name or public handle>

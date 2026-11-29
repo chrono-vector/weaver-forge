@@ -36,6 +36,18 @@ if str(TESTS_DIR) not in sys.path:
 import fixtures_lib as fx  # noqa: E402
 import validate_witness_evidence as v  # noqa: E402
 
+CONTAINER_OWNED_EVIDENCE = (
+    "BOOTSTRAP.txt",
+    "CLEAN_TARGET_PROOF.txt",
+    "BUILD_COMMAND.txt",
+    "BUILD_ENVIRONMENT.txt",
+    "BUILD_STDOUT.txt",
+    "BUILD_STDERR.txt",
+    "BUILD_EXIT_CODE.txt",
+    "BUILD_TIMING.txt",
+    "ARTIFACT_IDENTITY.txt",
+    "STATIC_ARTIFACT_INSPECTION.txt",
+)
 HOST_SCRIPT_NAME = "run_witness_narrow_build.sh"
 HOST_SCRIPT = SCRIPTS_DIR / HOST_SCRIPT_NAME
 CONTAINER_SCRIPT = SCRIPTS_DIR / "container_narrow_build.sh"
@@ -579,6 +591,20 @@ class Phase3EPostBuildIntegrityTests(unittest.TestCase):
         self._assert_complete_failed_post_build()
         self.assertEqual(_read_kv(self._post(), "outcome"), "INFRASTRUCTURE_FAILURE")
         self.assertEqual(_read_kv(self._post(), "docker_exit_code"), "NOT_STARTED")
+        for name in CONTAINER_OWNED_EVIDENCE:
+            self.assertFalse((self.evidence / name).exists(), name)
+        docker = self.evidence / "DOCKER_EXIT_CODE.txt"
+        self.assertTrue(docker.is_file())
+        self.assertEqual(_read_kv(docker, "docker_exit_code"), "NOT_STARTED")
+        self.assertEqual(_read_kv(docker, "outcome"), "INFRASTRUCTURE_FAILURE")
+        marker = (
+            self.workspace
+            / "tmp"
+            / "host-incomplete"
+            / "phase3e-test-run"
+            / "PACKAGE_INCOMPLETE.txt"
+        )
+        self.assertTrue(marker.is_file(), marker)
         self._assert_no_prohibited()
 
     def test_10_post_docker_unexpected_failure_complete_failed(self) -> None:
@@ -825,6 +851,114 @@ class Phase3EPostBuildIntegrityTests(unittest.TestCase):
         self.assertEqual(cp.returncode, 0, cp.stderr + cp.stdout)
         self._assert_no_prohibited()
         self.assertFalse((self.workspace / "home").joinpath(".cargo").exists())
+
+    def test_23_pre_docker_preserves_seeded_container_bytes(self) -> None:
+        seed = b"container-owned-seed\nstatus=NOT_REACHED\nmarker=PHASE3E-I-PRESERVE\n"
+        seeded = {}
+        for name in CONTAINER_OWNED_EVIDENCE:
+            path = self.evidence / name
+            path.write_bytes(seed + name.encode("ascii") + b"\n")
+            seeded[name] = path.read_bytes()
+        body = textwrap.dedent(
+            """\
+            set +e
+            (
+              finalize_pre_docker_infrastructure_failure "image_pull" 7 "pull failed"
+            )
+            ec=$?
+            set -e
+            printf 'EC=%s\\n' "$ec"
+            """
+        )
+        cp = self._run_sourced(body)
+        self.assertEqual(cp.returncode, 0, cp.stderr + cp.stdout)
+        self.assertIn("EC=7", cp.stdout)
+        for name, before in seeded.items():
+            self.assertEqual((self.evidence / name).read_bytes(), before, name)
+        self.assertTrue((self.evidence / "DOCKER_EXIT_CODE.txt").is_file())
+        self.assertTrue((self.evidence / "POST_BUILD_INTEGRITY.txt").is_file())
+
+    def test_24_unexpected_post_docker_preserves_container_bytes(self) -> None:
+        names = (
+            "BUILD_EXIT_CODE.txt",
+            "BUILD_TIMING.txt",
+            "ARTIFACT_IDENTITY.txt",
+            "STATIC_ARTIFACT_INSPECTION.txt",
+        )
+        seed = b"container-owned-seed\nstatus=NOT_REACHED\nmarker=PHASE3E-I-PRESERVE\n"
+        seeded = {}
+        for name in names:
+            path = self.evidence / name
+            path.write_bytes(seed + name.encode("ascii") + b"\n")
+            seeded[name] = path.read_bytes()
+        body = textwrap.dedent(
+            """\
+            set +e
+            (
+              finalize_post_docker_unexpected_failure "unexpected_x" 11 "infra"
+            )
+            ec=$?
+            set -e
+            printf 'EC=%s\\n' "$ec"
+            """
+        )
+        cp = self._run_sourced(body)
+        self.assertEqual(cp.returncode, 0, cp.stderr + cp.stdout)
+        self.assertIn("EC=11", cp.stdout)
+        for name, before in seeded.items():
+            self.assertEqual((self.evidence / name).read_bytes(), before, name)
+
+    def test_25_unexpected_post_docker_leaves_container_files_absent(self) -> None:
+        for name in (
+            "BUILD_EXIT_CODE.txt",
+            "BUILD_TIMING.txt",
+            "ARTIFACT_IDENTITY.txt",
+            "STATIC_ARTIFACT_INSPECTION.txt",
+        ):
+            self.assertFalse((self.evidence / name).exists(), name)
+        body = textwrap.dedent(
+            """\
+            set +e
+            (
+              finalize_post_docker_unexpected_failure "unexpected_x" 11 "infra"
+            )
+            ec=$?
+            set -e
+            printf 'EC=%s\\n' "$ec"
+            """
+        )
+        cp = self._run_sourced(body)
+        self.assertEqual(cp.returncode, 0, cp.stderr + cp.stdout)
+        self.assertIn("EC=11", cp.stdout)
+        for name in (
+            "BUILD_EXIT_CODE.txt",
+            "BUILD_TIMING.txt",
+            "ARTIFACT_IDENTITY.txt",
+            "STATIC_ARTIFACT_INSPECTION.txt",
+        ):
+            self.assertFalse((self.evidence / name).exists(), name)
+        self._assert_complete_failed_post_build()
+
+    def test_26_host_failure_does_not_create_build_timing(self) -> None:
+        self.assertFalse((self.evidence / "BUILD_TIMING.txt").exists())
+        body = textwrap.dedent(
+            """\
+            set +e
+            finalize_post_docker_host_failure \\
+              "unexpected_post_docker" 12 "boom" \\
+              "FAILED" "OK" "FAILED" "FAILED" "NO"
+            ec=$?
+            set -e
+            printf 'EC=%s\\n' "$ec"
+            test ! -e "$EVIDENCE_DIR/BUILD_TIMING.txt"
+            test ! -e "$EVIDENCE_DIR/BUILD_EXIT_CODE.txt"
+            """
+        )
+        cp = self._run_sourced(body)
+        self.assertEqual(cp.returncode, 0, cp.stderr + cp.stdout)
+        self.assertIn("EC=12", cp.stdout)
+        self.assertFalse((self.evidence / "BUILD_TIMING.txt").exists())
+        self.assertFalse((self.evidence / "BUILD_EXIT_CODE.txt").exists())
 
 
 if __name__ == "__main__":

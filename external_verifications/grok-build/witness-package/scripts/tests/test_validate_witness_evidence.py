@@ -119,8 +119,9 @@ def _check_regression_binding(tree: Path, template: bytes) -> None:
 def _pinned_regression_fixture(name: str, *, mode: str = "final-submission", mutable: bool = False):
     """Bounded Stage 2A acquisition; historical seals stay byte-identical.
 
-    Current rc6-r6 uses the already verified payload -> Manifest -> Binding
-    recipe. This does not generate/upgrade historical facts or source fixtures.
+    rc6-r6-synthetic-final keeps tree 670f818 as the historical predecessor.
+    Success bytes for its statement and verdict come from the working tree.
+    This does not generate/upgrade historical facts or source fixtures.
     """
     current = name == "rc6-r6-synthetic-final"
     oid = _REGRESSION_TREES[name]
@@ -201,6 +202,11 @@ def _pinned_regression_fixture(name: str, *, mode: str = "final-submission", mut
             assert cursor == len(stream)
             assert len(source) == (30 if current else 23 if name == "rc5-preliminary-success"
                                    else 26 if name == "rc5-synthetic-final-success" else 25)
+            if current:
+                from test_phase3f_validator_prerequisites import apply_current_final_success_base
+                source = apply_current_final_success_base(source)
+                audit["success_base"] = "working-tree-rc6-r6-synthetic-final"
+                audit["historical_tree_not_success_base"] = oid
             excluded = {_REGRESSION_MANIFEST, _REGRESSION_BINDING} if current else {_REGRESSION_MANIFEST}
             payload = {n: raw for n, raw in source.items() if n not in excluded}
             for n in ("BOOTSTRAP.txt", "STATIC_ARTIFACT_INSPECTION.txt"):
@@ -663,7 +669,12 @@ class OutcomeConsistencyTests(unittest.TestCase):
 
             if variant != "success":
                 self.assertIn(variant, {"infra-before", "infra-after", "invalid-exit",
-                                       "missing-outcome", "unknown-outcome"})
+                                       "missing-outcome", "unknown-outcome",
+                                       "infra-after-present",
+                                       "infra-after-inspection-incomplete",
+                                       "infra-after-timing-missing"})
+                preserve_artifact = variant in {
+                    "infra-after-present", "infra-after-inspection-incomplete"}
                 started = "NO" if variant == "infra-before" else "YES"
                 exit_code = "NOT_APPLICABLE" if started == "NO" else "101"
                 for filename, keys in {
@@ -688,36 +699,50 @@ class OutcomeConsistencyTests(unittest.TestCase):
                         replace_field("BUILD_TIMING.txt", key, "NOT_APPLICABLE")
                 for key, value in {
                     "cargo_started": started, "cargo_exit_code": exit_code,
-                    "artifact_present": "NO", "artifact_identity_complete": "NOT_APPLICABLE",
-                    "static_inspection_complete": "NOT_APPLICABLE",
                 }.items():
                     replace_field("HOST_OUTCOME_INGESTION.txt", key, value)
-                for key in ("applicable", "artifact_present", "static_inspection_complete"):
-                    replace_field("ARTIFACT_IDENTITY.txt", key, "no")
-                for key in ("artifact_path", "artifact_filename", "artifact_size_bytes",
-                            "artifact_sha256", "gnu_build_id"):
-                    replace_field("ARTIFACT_IDENTITY.txt", key, "NOT_APPLICABLE")
-                with (tree / "ARTIFACT_IDENTITY.txt").open("ab") as handle:
-                    handle.write(b"reason=synthetic_container_infrastructure_fault_no_artifact\n")
-                for key, value in {"status": "NOT_APPLICABLE", "outcome": "NOT_APPLICABLE",
-                                   "applicable": "no", "artifact_present": "no",
-                                   "artifact_path": "NOT_APPLICABLE", "inspection_complete": "no",
-                                   "failure_stage": "container_infrastructure",
-                                   "reason": "synthetic_container_infrastructure_fault_no_artifact"}.items():
-                    replace_field("STATIC_ARTIFACT_INSPECTION.txt", key, value)
-                static_fields, parse_errors = v.parse_kv(
-                    (tree / "STATIC_ARTIFACT_INSPECTION.txt").read_text(encoding="utf-8"))
-                self.assertEqual(parse_errors, [])
-                for key in static_fields:
-                    if key.endswith(("_command", "_output", "_exit_code")):
-                        replace_field("STATIC_ARTIFACT_INSPECTION.txt", key, "")
-                replace_field("POST_BUILD_INTEGRITY.txt", "artifact_exists", "no")
-                replace_field("POST_BUILD_INTEGRITY.txt", "artifact_path", "NOT_APPLICABLE")
-                for key in ("artifact_sha256", "artifact_byte_size"):
-                    replace_field(_REGRESSION_BINDING, key, "NOT_APPLICABLE")
+                if preserve_artifact:
+                    replace_field("STATIC_ARTIFACT_INSPECTION.txt", "outcome", "NOT_APPLICABLE")
+                    if variant == "infra-after-inspection-incomplete":
+                        replace_field("STATIC_ARTIFACT_INSPECTION.txt", "inspection_complete", "no")
+                        replace_field("STATIC_ARTIFACT_INSPECTION.txt", "status", "FAILED")
+                        replace_field("HOST_OUTCOME_INGESTION.txt", "static_inspection_complete", "NO")
+                else:
+                    for key, value in {
+                        "artifact_present": "NO", "artifact_identity_complete": "NOT_APPLICABLE",
+                        "static_inspection_complete": "NOT_APPLICABLE",
+                    }.items():
+                        replace_field("HOST_OUTCOME_INGESTION.txt", key, value)
+                    for key in ("applicable", "artifact_present", "static_inspection_complete"):
+                        replace_field("ARTIFACT_IDENTITY.txt", key, "no")
+                    for key in ("artifact_path", "artifact_filename", "artifact_size_bytes",
+                                "artifact_sha256", "gnu_build_id"):
+                        replace_field("ARTIFACT_IDENTITY.txt", key, "NOT_APPLICABLE")
+                    with (tree / "ARTIFACT_IDENTITY.txt").open("ab") as handle:
+                        handle.write(b"reason=synthetic_container_infrastructure_fault_no_artifact\n")
+                    for key, value in {"status": "NOT_APPLICABLE", "outcome": "NOT_APPLICABLE",
+                                       "applicable": "no", "artifact_present": "no",
+                                       "artifact_path": "NOT_APPLICABLE", "inspection_complete": "no",
+                                       "failure_stage": "container_infrastructure",
+                                       "reason": "synthetic_container_infrastructure_fault_no_artifact"}.items():
+                        replace_field("STATIC_ARTIFACT_INSPECTION.txt", key, value)
+                    static_fields, parse_errors = v.parse_kv(
+                        (tree / "STATIC_ARTIFACT_INSPECTION.txt").read_text(encoding="utf-8"))
+                    self.assertEqual(parse_errors, [])
+                    for key in static_fields:
+                        if key.endswith(("_command", "_output", "_exit_code")):
+                            replace_field("STATIC_ARTIFACT_INSPECTION.txt", key, "")
+                    replace_field("POST_BUILD_INTEGRITY.txt", "artifact_exists", "no")
+                    replace_field("POST_BUILD_INTEGRITY.txt", "artifact_path", "NOT_APPLICABLE")
+                    for key in ("artifact_sha256", "artifact_byte_size"):
+                        replace_field(_REGRESSION_BINDING, key, "NOT_APPLICABLE")
+                if variant == "infra-after-timing-missing":
+                    replace_field("BUILD_TIMING.txt", "cargo_started_utc", "NOT_APPLICABLE")
+                    replace_field("BUILD_TIMING.txt", "cargo_finished_utc", "NOT_APPLICABLE")
                 if mode == "final-submission":
                     replace_field("WITNESS_STATEMENT.md", "authoritative_outcome", "INFRASTRUCTURE_FAILURE")
-                    replace_field("WITNESS_STATEMENT.md", "artifact_sha256", "NOT_APPLICABLE")
+                    if not preserve_artifact:
+                        replace_field("WITNESS_STATEMENT.md", "artifact_sha256", "NOT_APPLICABLE")
                     replace_field("WITNESS_STATEMENT.md", "final_machine_ceiling", "INDETERMINATE")
                     statement, errors = v.parse_kv((tree / "WITNESS_STATEMENT.md").read_text(encoding="utf-8"))
                     self.assertEqual(errors, [])
@@ -913,6 +938,36 @@ class OutcomeConsistencyTests(unittest.TestCase):
                     audit.update({"argv": argv, "cli_exit": cp.returncode,
                                   "stdout": cp.stdout.decode("utf-8"), "stderr": cp.stderr.decode("utf-8"),
                                   "api_errors": errors, "inventory_and_all_bytes_unchanged": True})
+
+    def test_stage2b_infra_container_facts(self):
+        """Cargo-after infrastructure reads container facts and does not invent times."""
+        timing_missing = [
+            "BUILD_TIMING.txt: cargo_started_utc must be a recorded cargo timestamp "
+            "when outcome is INFRASTRUCTURE_FAILURE and cargo_started=YES",
+            "BUILD_TIMING.txt: cargo_finished_utc must be a recorded cargo timestamp "
+            "when outcome is INFRASTRUCTURE_FAILURE and cargo_started=YES",
+        ]
+        expectations = {
+            "infra-after-present": [],
+            "infra-after-inspection-incomplete": [],
+            "infra-after-timing-missing": timing_missing,
+        }
+        for mode in ("host-preliminary", "final-submission"):
+            for variant, expected in expectations.items():
+                with self.subTest(mode=mode, variant=variant), self._stage2b_case(mode, variant) as (tree, audit):
+                    before = _regression_snapshot(tree)
+                    errors, ceiling = v._evaluate_dir(tree, mode=mode)
+                    self.assertEqual(errors, expected)
+                    self.assertEqual(ceiling, "INDETERMINATE")
+                    self.assertEqual(_regression_snapshot(tree), before)
+                    audit.update({
+                        "expected_diagnostics": expected,
+                        "actual_diagnostics": errors,
+                        "literal_expected_ceiling": "INDETERMINATE",
+                        "computed_ceiling": ceiling,
+                        "exact_diagnostic_multiset": True,
+                        "no_write": True,
+                    })
 
     def test_docker_outcome_disagreement_fails(self):
         files = fx.build_scenario("success-artifact-present")
@@ -1856,7 +1911,7 @@ class PackageVersionAwareExpectedTagTests(unittest.TestCase):
             self.assertEqual(v.validate_dir(tree, schema_register_version="rc6.1"), [])
             hist = (tree / "WEAVER_FORGE_PACKAGE_IDENTITY.txt").read_text(encoding="utf-8")
             self.assertIn(f"weaver_forge_tag_requested={v.PACKAGE_TAG_HISTORICAL_RC4}", hist)
-        # Current payload is fixed Git material; only its two derived seal files differ.
+        # Current success base is the working-tree fixture, not tree 670f818.
         with _pinned_regression_fixture("rc6-r6-synthetic-final") as tree:
             identity = (tree / "WEAVER_FORGE_PACKAGE_IDENTITY.txt").read_text(encoding="utf-8")
             self.assertIn("package_version=1.0.0-rc8", identity)
@@ -2473,6 +2528,140 @@ class FramedStdoutV1Tests(unittest.TestCase):
                 audit["t1"] = {"one_evaluation": True, "one_ceiling_calculation": True,
                                "legacy_stdout_identical": True, "API_unchanged": True,
                                "subprocess_stdout": cp.stdout.decode("utf-8"), "no_write": True}
+
+
+class FramedStdoutFullV1Tests(unittest.TestCase):
+    """framed-json-full-v1. v1 frames and the 21-field host record stay unchanged."""
+
+    def _case(self, mode="host-preliminary", variant="success"):
+        return OutcomeConsistencyTests._stage2b_case(self, mode, variant)
+
+    def _invoke(self, path, fmt, mode="host-preliminary"):
+        import io
+        from contextlib import redirect_stdout, redirect_stderr
+        out, err = io.StringIO(), io.StringIO()
+        args = [str(path), "--" + mode, "--result-format", fmt,
+                "--result-request-id", _T1_REQUEST]
+        with redirect_stdout(out), redirect_stderr(err):
+            code = v.main(args)
+        return code, out.getvalue(), err.getvalue()
+
+    def _object(self, text, token):
+        begin = "WEAVER_FORGE_VALIDATOR_RESULT_BEGIN " + token
+        end = "WEAVER_FORGE_VALIDATOR_RESULT_END " + token
+        lines = text.splitlines()
+        self.assertEqual(lines[-3], begin)
+        self.assertEqual(lines[-1], end)
+        self.assertEqual(text.count(begin), 1)
+        return json.loads(lines[-2])
+
+    def test_full_01_both_modes_share_meaning_and_reject_each_other(self):
+        import validator_stdout_consumer as consumer
+        for mode in ("host-preliminary", "final-submission"):
+            with self.subTest(mode=mode), self._case(mode) as (tree, _audit):
+                before = _regression_snapshot(tree)
+                v1_code, v1_out, v1_err = self._invoke(tree, "framed-json-v1", mode)
+                full_code, full_out, full_err = self._invoke(tree, "framed-json-full-v1", mode)
+                self.assertEqual((v1_code, v1_err, full_code, full_err), (0, "", 0, ""))
+                v1_obj = self._object(v1_out, "v1")
+                full_obj = self._object(full_out, "full-v1")
+                self.assertEqual(set(v1_obj), _T1_KEYS)
+                self.assertNotIn("validator_status", v1_obj)
+                self.assertEqual(set(full_obj), _T1_KEYS | {"validator_status"})
+                shared = ("structural_status", "error_count", "ceiling_state", "computed_ceiling", "result_scope", "mode")
+                self.assertEqual({key: v1_obj[key] for key in shared}, {key: full_obj[key] for key in shared})
+                self.assertEqual((full_obj["structural_status"], full_obj["computed_ceiling"], full_obj["validator_status"]),
+                                 ("PASS", "PASS", "PASS"))
+                self.assertNotIn("record_owner", full_obj)
+                self.assertNotIn("machine_verdict_ceiling", full_obj)
+                self.assertNotIn("stdout_capture_sha256", full_obj)
+                raw = full_out.encode("utf-8")
+                saved = tree.parent / "VALIDATOR_STDOUT.txt"
+                saved.write_bytes(raw)
+                self.assertEqual(hashlib.sha256(saved.read_bytes()).hexdigest(), hashlib.sha256(raw).hexdigest())
+                self.assertIn(b'"computed_ceiling":"PASS"', saved.read_bytes())
+                self.assertIn(b'"validator_status":"PASS"', saved.read_bytes())
+                saved.unlink()
+                self.assertEqual(_regression_snapshot(tree), before)
+                with self.assertRaises(consumer.ConsumerRejected):
+                    consumer.consume_stdout_v1(full_out.encode("utf-8"), consumer.ExpectedContext(
+                        _T1_REQUEST, mode, consumer.ExpectedBinding(**full_obj["binding"])), full_code)
+                with self.assertRaises(consumer.ConsumerRejected):
+                    consumer.consume_stdout_full_v1(v1_out.encode("utf-8"), consumer.ExpectedContext(
+                        _T1_REQUEST, mode, consumer.ExpectedBinding(**v1_obj["binding"])), v1_code)
+
+    def test_full_02_unknown_format_and_not_computed(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory(prefix="full_args_") as temporary:
+            valid = [temporary, "--host-preliminary", "--result-format", "framed-json-full-v1",
+                     "--result-request-id", _T1_REQUEST]
+            for fmt in ("framed-json-v2", "framed-json-full-v2", "framed-json-full"):
+                args = [temporary if item != "framed-json-full-v1" else fmt for item in valid]
+                with self.subTest(fmt=fmt), mock.patch.object(v, "_evaluate_dir") as evaluate:
+                    import io
+                    from contextlib import redirect_stdout, redirect_stderr
+                    out, err = io.StringIO(), io.StringIO()
+                    with redirect_stdout(out), redirect_stderr(err), self.assertRaises(SystemExit) as caught:
+                        v.main(args)
+                    self.assertEqual(caught.exception.code, 2)
+                    evaluate.assert_not_called()
+                    self.assertNotIn("full-v1", out.getvalue())
+            missing = Path(temporary) / "absent"
+            code, out, err = self._invoke(missing, "framed-json-full-v1")
+            obj = self._object(out, "full-v1")
+            self.assertEqual((code, err, obj["ceiling_state"], obj["computed_ceiling"], obj["validator_status"]),
+                             (1, "", "NOT_COMPUTED", None, None))
+            self.assertNotIn("INDETERMINATE", out.splitlines()[-2])
+
+    def test_full_03_host_failure_cap_does_not_change_v1(self):
+        from unittest import mock
+        cases = (
+            (b"evidence_completeness_status=INCOMPLETE\n", [], "PASS", "PASS", "PASS"),
+            (b"evidence_completeness_status=FAILED\n", [], "PASS", "INDETERMINATE", "FAILED"),
+            (b"host_infrastructure_status=FAILED\n", [], "PASS", "INDETERMINATE", "FAILED"),
+            (b"host_source_integrity_status=FAILED\n", [], "FAIL", "FAIL", "FAILED"),
+            (b"post_build_integrity_status=FAILED\n", [], "PARTIAL", "INDETERMINATE", "FAILED"),
+            (b"evidence_completeness_status=INCOMPLETE\n", [], "PARTIAL", "PARTIAL", "FAILED"),
+            (b"\xff", [], "PASS", "PASS", "PASS"),
+            (None, [], "PASS", "PASS", "PASS"),
+            (b"evidence_completeness_status=FAILED\n", ["literal"], "PASS", "INDETERMINATE", "FAILED"),
+        )
+        with tempfile.TemporaryDirectory(prefix="full_cap_") as temporary:
+            root = Path(temporary)
+            for raw, errors, ceiling, expected_ceiling, expected_status in cases:
+                with self.subTest(raw=raw, ceiling=ceiling, errors=errors):
+                    path = root / "HOST_OUTCOME_INGESTION.txt"
+                    if path.exists():
+                        path.unlink()
+                    if raw is not None:
+                        path.write_bytes(raw)
+                    with mock.patch.object(v, "_evaluate_dir", return_value=(errors, ceiling)):
+                        full_code, full_out, full_err = self._invoke(root, "framed-json-full-v1")
+                        v1_code, v1_out, v1_err = self._invoke(root, "framed-json-v1")
+                    self.assertEqual(full_err, "")
+                    self.assertEqual(v1_err, "")
+                    full_obj = self._object(full_out, "full-v1")
+                    v1_obj = self._object(v1_out, "v1")
+                    self.assertEqual(full_obj["computed_ceiling"], expected_ceiling)
+                    self.assertEqual(full_obj["validator_status"], expected_status)
+                    self.assertEqual(v1_obj["computed_ceiling"], ceiling)
+                    self.assertNotIn("validator_status", v1_obj)
+                    self.assertEqual(full_code, 1 if errors else 0)
+                    self.assertEqual(v1_code, full_code)
+                    self.assertEqual(full_obj["structural_status"], "FAIL" if errors else "PASS")
+
+    def test_full_04_real_infra_ceiling_stays_indeterminate(self):
+        with self._case(variant="infra-after-present") as (tree, _audit):
+            _code, v1_out, v1_err = self._invoke(tree, "framed-json-v1")
+            code, full_out, full_err = self._invoke(tree, "framed-json-full-v1")
+            self.assertEqual((v1_err, full_err, code), ("", "", 0))
+            v1_obj = self._object(v1_out, "v1")
+            full_obj = self._object(full_out, "full-v1")
+            self.assertEqual(v1_obj["computed_ceiling"], "INDETERMINATE")
+            self.assertEqual(full_obj["computed_ceiling"], "INDETERMINATE")
+            self.assertEqual(full_obj["validator_status"], "FAILED")
+            self.assertNotIn("validator_status", v1_obj)
+            self.assertEqual(v._evaluate_dir(tree, mode="host-preliminary")[1], "INDETERMINATE")
 
 
 if __name__ == "__main__":

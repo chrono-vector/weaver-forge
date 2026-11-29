@@ -1729,7 +1729,7 @@
       ],
       "conditional_variants": [],
       "run_id_required": true,
-      "note": "RC6-R3: run_id required. For CARGO_SUCCEEDED_ARTIFACT_PRESENT, artifact_sha256 and artifact_size_bytes mandatory; other outcomes use applicable=no + reason (existing NOT_APPLICABLE-class semantics)."
+      "note": "RC6-R3: run_id required. Field set unchanged. CARGO_SUCCEEDED_ARTIFACT_PRESENT requires artifact_sha256 and artifact_size_bytes. CARGO_SUCCEEDED_ARTIFACT_MISSING uses applicable=yes, artifact_present=no, and reason. CARGO_FAILED, BUILD_NOT_STARTED, and INFRASTRUCTURE_FAILURE with cargo_started=NO use applicable=no, artifact_present=no, and reason. INFRASTRUCTURE_FAILURE with cargo_started=YES keeps the container's applicable, artifact_present, hash, size, filename, and path."
     },
     {
       "artifact_id": "STATIC_ARTIFACT_INSPECTION.txt",
@@ -2091,7 +2091,7 @@
           "name": "execution_timing_source_file",
           "requirement": "required",
           "legal_values": [
-            "BUILD_TIMING.txt"
+            "DOCKER_EXIT_CODE.txt"
           ]
         },
         {
@@ -2153,7 +2153,7 @@
       ],
       "conditional_variants": [],
       "run_id_required": true,
-      "note": "RC6-R6 R6-M2: central package/final-binding refs plus direct critical equality bindings to run/outcome/artifact/manifest/statement/deviation/redaction/ceiling identities, and RC4B-033/034 timing-source equality to BUILD_TIMING.txt docker_started_utc/docker_finished_utc. Statement copies authoritative values only.",
+      "note": "RC6-R6 R6-M2: central package/final-binding refs plus direct critical equality bindings to run/outcome/artifact/manifest/statement/deviation/redaction/ceiling identities, and RC4B-033/034 timing-source equality to host-owned DOCKER_EXIT_CODE.txt docker_started_utc/docker_finished_utc. Statement copies authoritative values only. docker_elapsed_seconds stays on container-owned BUILD_TIMING.txt.",
       "legal_values": {
         "deviation_state": [
           "NONE",
@@ -2195,7 +2195,7 @@
           "yes"
         ],
         "execution_timing_source_file": [
-          "BUILD_TIMING.txt"
+          "DOCKER_EXIT_CODE.txt"
         ],
         "execution_timing_source_start_field": [
           "docker_started_utc"

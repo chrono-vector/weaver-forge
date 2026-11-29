@@ -89,7 +89,7 @@ class Rc6R6StatementTimingTests(unittest.TestCase):
         stmt = v.parse_kv((tree / "WITNESS_STATEMENT.md").read_text(encoding="utf-8"))[0]
         expected = sb.compute_statement_identity_sha256(stmt)
         self.assertEqual(stmt["statement_identity_sha256"], expected)
-        self.assertEqual(stmt["execution_timing_source_file"], "BUILD_TIMING.txt")
+        self.assertEqual(stmt["execution_timing_source_file"], "DOCKER_EXIT_CODE.txt")
         self.assertEqual(stmt["execution_timing_source_start_field"], "docker_started_utc")
         self.assertEqual(stmt["execution_timing_source_end_field"], "docker_finished_utc")
 
@@ -100,7 +100,7 @@ class Rc6R6StatementTimingTests(unittest.TestCase):
             "execution_started_utc=2026-07-22T00:00:00Z",
             "execution_started_utc=2026-07-22T02:00:00Z",
         )
-        # Keep finished earlier → reversed + mismatch vs BUILD_TIMING
+        # Keep finished earlier → reversed + mismatch vs DOCKER_EXIT_CODE.txt
         (tree / "WITNESS_STATEMENT.md").write_text(text, encoding="utf-8", newline="\n")
         errs = v.validate_dir(tree)
         self.assertTrue(any("execution_started_utc" in e for e in errs))
@@ -109,12 +109,57 @@ class Rc6R6StatementTimingTests(unittest.TestCase):
         tree = _copy_fixture("rc6-r6-synthetic-final")
         text = (tree / "WITNESS_STATEMENT.md").read_text(encoding="utf-8")
         text = text.replace(
+            "execution_timing_source_file=DOCKER_EXIT_CODE.txt",
             "execution_timing_source_file=BUILD_TIMING.txt",
-            "execution_timing_source_file=BUILD_EXIT_CODE.txt",
         )
         (tree / "WITNESS_STATEMENT.md").write_text(text, encoding="utf-8", newline="\n")
         errs = v.validate_dir(tree)
         self.assertTrue(any("execution_timing_source_file" in e for e in errs))
+        self.assertTrue(any("DOCKER_EXIT_CODE.txt" in e for e in errs))
+
+    def test_04b_equality_reads_host_docker_exit_not_build_timing(self) -> None:
+        tree = _copy_fixture("rc6-r6-synthetic-final")
+        started = (tree / "DOCKER_EXIT_CODE.txt").read_text(encoding="utf-8")
+        started = started.replace(
+            "docker_started_utc=2026-07-22T00:00:00Z",
+            "docker_started_utc=2026-07-22T00:00:01Z",
+            1,
+        )
+        (tree / "DOCKER_EXIT_CODE.txt").write_text(started, encoding="utf-8", newline="\n")
+        errs = v.validate_dir(tree)
+        self.assertTrue(any("DOCKER_EXIT_CODE.txt docker_started_utc" in e for e in errs), errs)
+        self.assertFalse(any("BUILD_TIMING.txt docker_started_utc" in e for e in errs), errs)
+
+        tree_ok = _copy_fixture("rc6-r6-synthetic-final")
+        timing = (tree_ok / "BUILD_TIMING.txt").read_text(encoding="utf-8")
+        timing = timing.replace(
+            "docker_started_utc=2026-07-22T00:00:00Z",
+            "docker_started_utc=2026-07-22T00:00:01Z",
+            1,
+        )
+        (tree_ok / "BUILD_TIMING.txt").write_text(timing, encoding="utf-8", newline="\n")
+        import evidence_inventory as ei
+
+        ei.write_evidence_manifest(
+            tree_ok, nested_classes=srl.load_active_register().nested_class_records()
+        )
+        manifest = (tree_ok / "EVIDENCE_MANIFEST.sha256").read_bytes()
+        digest = hashlib.sha256(manifest).hexdigest()
+        binding = (tree_ok / "WEAVER_FORGE_FINAL_BINDING.txt").read_text(encoding="utf-8")
+        lines = []
+        replaced = 0
+        for line in binding.splitlines():
+            if line.startswith("final_manifest_sha256=") and replaced == 0:
+                lines.append(f"final_manifest_sha256={digest}")
+                replaced = 1
+            else:
+                lines.append(line)
+        self.assertEqual(replaced, 1)
+        binding = "\n".join(lines) + "\n"
+        (tree_ok / "WEAVER_FORGE_FINAL_BINDING.txt").write_text(
+            binding, encoding="utf-8", newline="\n"
+        )
+        self.assertEqual(v.validate_dir(tree_ok), [])
 
 
 class Rc6R6IntakeCorrectionTests(unittest.TestCase):

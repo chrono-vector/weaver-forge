@@ -378,9 +378,9 @@
     },
     "known_current_violation": {
       "id": "HOST_OVERWRITES_CONTAINER_BUILD_EXIT_CODE",
-      "status": "UNRESOLVED_IMPLEMENTATION_VIOLATION",
+      "status": "RESOLVED_CURRENT_SOURCE",
       "remediation_phase": "3D",
-      "description": "Current host script may overwrite container BUILD_EXIT_CODE.txt / outcome after post-Docker source integrity or invalid-outcome handling. Contract prohibits this; implementation remains noncompliant until Phase 3D."
+      "description": "Current source of enforce_post_docker_source_integrity_boundary does not write BUILD_EXIT_CODE.txt. It sets host failure fields and delegates to finalize_post_docker_host_failure. host_may_replace_valid_container_outcome remains false. This status does not change contract_status or acceptance conditions."
     }
   },
   "inference_rules": {
@@ -401,9 +401,9 @@
     "fail_closed": true,
     "known_current_violation": {
       "id": "VALIDATOR_DETERMINE_OUTCOME_INFERENCE",
-      "status": "UNRESOLVED_IMPLEMENTATION_VIOLATION",
+      "status": "RESOLVED_CURRENT_SOURCE",
       "remediation_phase": "later_validator_slice",
-      "description": "validate_witness_evidence.determine_outcome currently infers outcome from cargo_started/build_status when explicit outcome is absent/invalid. Contract prohibits inference; implementation remains noncompliant until a later slice removes it."
+      "description": "Current source of determine_outcome requires an explicit outcome and fail-closes. It does not infer an outcome from cargo_started or build_status. validator_may_infer_container_outcome remains false. This status does not change contract_status or acceptance conditions."
     }
   },
   "success_eligibility": {
@@ -445,7 +445,7 @@
   "known_implementation_violations": [
     {
       "id": "VALIDATOR_DETERMINE_OUTCOME_INFERENCE",
-      "status": "UNRESOLVED_IMPLEMENTATION_VIOLATION",
+      "status": "RESOLVED_CURRENT_SOURCE",
       "component": "validate_witness_evidence.py",
       "symbol": "determine_outcome",
       "remediation_phase": "later_validator_slice",
@@ -453,7 +453,7 @@
     },
     {
       "id": "HOST_OVERWRITES_CONTAINER_BUILD_EXIT_CODE",
-      "status": "UNRESOLVED_IMPLEMENTATION_VIOLATION",
+      "status": "RESOLVED_CURRENT_SOURCE",
       "component": "run_witness_narrow_build.sh",
       "symbol": "enforce_post_docker_source_integrity_boundary",
       "remediation_phase": "3D",

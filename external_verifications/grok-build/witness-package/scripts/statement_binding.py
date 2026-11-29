@@ -3,7 +3,8 @@
 
 Computes statement_identity_sha256 over the fixed critical binding field set
 (excluding statement_identity_sha256 itself) and validates timing-source
-equality against BUILD_TIMING.txt. Uses only the Python standard library.
+equality against host-owned DOCKER_EXIT_CODE.txt. Uses only the Python
+standard library.
 """
 
 from __future__ import annotations
@@ -37,7 +38,7 @@ STATEMENT_IDENTITY_PAYLOAD_FIELDS: tuple[str, ...] = (
 EXECUTION_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 EXECUTION_INSTANT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 
-FIXED_TIMING_SOURCE_FILE = "BUILD_TIMING.txt"
+FIXED_TIMING_SOURCE_FILE = "DOCKER_EXIT_CODE.txt"
 FIXED_TIMING_START_FIELD = "docker_started_utc"
 FIXED_TIMING_END_FIELD = "docker_finished_utc"
 
@@ -81,7 +82,8 @@ def validate_timing_grammar(
     errors: list[str] = []
     if source_file != FIXED_TIMING_SOURCE_FILE:
         errors.append(
-            "execution_timing_source_file must equal BUILD_TIMING.txt "
+            "execution_timing_source_file must equal "
+            f"{FIXED_TIMING_SOURCE_FILE} "
             f"(found {source_file!r})"
         )
     if source_start_field != FIXED_TIMING_START_FIELD:
@@ -124,28 +126,28 @@ def validate_timing_grammar(
     return errors
 
 
-def validate_timing_equality_against_build_timing(
+def validate_timing_equality_against_docker_exit(
     *,
     execution_started_utc: str,
     execution_finished_utc: str,
-    build_timing_fields: dict[str, str],
+    docker_exit_fields: dict[str, str],
 ) -> list[str]:
-    """Equality-bind statement timing to BUILD_TIMING.txt authoritative fields."""
+    """Equality-bind statement timing to host-owned DOCKER_EXIT_CODE.txt fields."""
     errors: list[str] = []
-    docker_started = build_timing_fields.get(FIXED_TIMING_START_FIELD, "")
-    docker_finished = build_timing_fields.get(FIXED_TIMING_END_FIELD, "")
+    docker_started = docker_exit_fields.get(FIXED_TIMING_START_FIELD, "")
+    docker_finished = docker_exit_fields.get(FIXED_TIMING_END_FIELD, "")
     if not docker_started:
-        errors.append("BUILD_TIMING.txt docker_started_utc is missing")
+        errors.append("DOCKER_EXIT_CODE.txt docker_started_utc is missing")
     if not docker_finished:
-        errors.append("BUILD_TIMING.txt docker_finished_utc is missing")
+        errors.append("DOCKER_EXIT_CODE.txt docker_finished_utc is missing")
     if docker_started and execution_started_utc != docker_started:
         errors.append(
-            "execution_started_utc must equal BUILD_TIMING.txt docker_started_utc "
+            "execution_started_utc must equal DOCKER_EXIT_CODE.txt docker_started_utc "
             f"(statement={execution_started_utc!r} timing={docker_started!r})"
         )
     if docker_finished and execution_finished_utc != docker_finished:
         errors.append(
-            "execution_finished_utc must equal BUILD_TIMING.txt docker_finished_utc "
+            "execution_finished_utc must equal DOCKER_EXIT_CODE.txt docker_finished_utc "
             f"(statement={execution_finished_utc!r} timing={docker_finished!r})"
         )
     return errors
